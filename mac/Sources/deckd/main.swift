@@ -51,6 +51,10 @@ struct Options {
     var audioKbps = 96
     /// 오디오 골든(`이름=hex` 줄)을 찍고 끝낸다 — `run.sh golden` 이 폰 쪽과 대조.
     var printAudioGolden = false
+    /// 송신 대기열이 이 시간(ms)을 넘으면 영상을 버리고 키프레임을 요청한다([SendPolicy]).
+    var videoBacklogMs = 300.0
+    /// 송신 대기열이 이 시간(ms)을 넘으면 소리 패킷을 버린다.
+    var audioBacklogMs = 200.0
 }
 
 func parseArgs() -> Options {
@@ -77,6 +81,8 @@ func parseArgs() -> Options {
         case "--no-audio": o.noAudio = true
         case "--audio-kbps": o.audioKbps = max(16, min(256, Int(it.next() ?? "") ?? o.audioKbps))
         case "--print-audio-golden": o.printAudioGolden = true
+        case "--video-backlog-ms": o.videoBacklogMs = max(30, Double(it.next() ?? "") ?? o.videoBacklogMs)
+        case "--audio-backlog-ms": o.audioBacklogMs = max(20, Double(it.next() ?? "") ?? o.audioBacklogMs)
         case "-v", "--verbose": o.verbose = true
         case "-h", "--help":
             print("""
@@ -109,6 +115,8 @@ func parseArgs() -> Options {
               --no-audio         소리 송출을 끈다(클라의 «이 기기로/둘 다» 요청을 받지 않는다)
               --audio-kbps <n>   Opus 목표 비트레이트 (기본 96)
               --print-audio-golden  오디오 패킷 골든(이름=hex)을 출력하고 종료
+              --video-backlog-ms <n>  송신 대기열이 이 시간을 넘으면 영상을 버리고 키프레임 요청 (기본 300)
+              --audio-backlog-ms <n>  송신 대기열이 이 시간을 넘으면 소리 패킷을 버린다 (기본 200)
               -v, --verbose      프레임 단위 로그
             """)
             exit(0)
@@ -192,6 +200,8 @@ final class DeckServer {
     ///    30fps 면 4개는 **133ms** 인데, NACK 은 탐지 80ms + 편도 지연 뒤에 오고 재시도까지 하면
     ///    400ms 가 넘는다. 그러면 NACK 이 거의 다 「이미 버린 프레임」으로 떨어져 아무 효과가 없다.
     ///    클라가 미완성 프레임을 400ms 에 버리므로 그보다 넉넉한 600ms 를 들고 있는다.
+    /// 🚨 sendQueue 에서만 읽고 쓴다. 대기열에서 버린 프레임은 보내지 않았으므로 여기 들어오지 않는다 —
+    ///    그 번호로 NACK 이 올 일은 없다(frameId 도 실제로 보낼 때 매긴다).
     private var recentFrames: [(fid: UInt32, packets: [Data], at: Date, bytes: Int)] = []
     private let recentFramesTTL: TimeInterval = 0.6
     /// 총량 상한. 키프레임이 연달아 나오는 구간에서 메모리가 부는 것을 막는다.
@@ -200,9 +210,76 @@ final class DeckServer {
     /// 조각 12개를 내보낸 뒤 쉴 시간(µs). **버스트 상한에서 유도한다.**
     /// 전에는 200µs 상수였는데 그게 ≈576Mbps 라 사실상 제한이 없었다.
     private var paceUSec: UInt32 {
-        let burst = opts.burstBps > 0 ? opts.burstBps : opts.bitrate * 3
         return UInt32(max(0, min(50_000,
-            Double(12 * Proto.maxDatagram * 8) / Double(max(1, burst)) * 1_000_000)))
+            Double(12 * Proto.maxDatagram * 8) / Double(max(1, burstBps)) * 1_000_000)))
+    }
+    private var burstBps: Int { opts.burstBps > 0 ? opts.burstBps : opts.bitrate * 3 }
+
+    // MARK: 송신 대기열 (README «송신 대기열 제한»)
+    //
+    // 영상 조각과 NACK 재전송은 전용 직렬 큐 [sendQueue] 에서 페이싱하며 보낸다. 인코더 콜백 스레드는
+    // 대기열에 넣고 바로 돌아온다. 넣기 전에 [SendPolicy] 가 대기 시간을 보고 받을지 정한다.
+    // 🚨 recentFrames·frameId 는 sendQueue 에서만 만진다(전에는 인코더 스레드와 수신 스레드가 같이 만졌다).
+    private let sendQueue = DispatchQueue(label: "deck.send", qos: .userInteractive)
+    /// 아래 «sendLock» 표시 필드를 지킨다. 인코더·오디오·수신 스레드와 sendQueue 가 같이 본다.
+    private let sendLock = NSLock()
+    private var policy: SendPolicy                       // sendLock
+    /// 아직 sendto 로 넘기지 못한 바이트(시작 전 작업 + 진행 중 작업의 남은 몫). sendLock
+    private var queuedBytes = 0
+    /// 아직 시작하지 않은 작업(id, 넣은 시각 초). 직렬 큐라 FIFO 다. sendLock
+    private var waiting: [(id: UInt64, at: Double)] = []
+    private var jobSeq: UInt64 = 0                       // sendLock
+    /// 올리면 대기 중인 작업(영상·재전송)이 시작할 때 전부 건너뛴다. sendLock
+    private var sendGen: UInt64 = 0
+    private var droppedFrames = 0                        // sendLock
+    private var droppedAudio = 0                         // sendLock
+    private var skippedNacks = 0                         // sendLock
+    private var lastDropLog: Double = 0                  // sendLock
+    /// 합성 모드에서 키프레임 요청을 받았나(합성 송출은 인코더를 거치지 않는다). sendLock
+    private var syntheticKeyPending = false
+
+    private static func nowSec() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
+
+    /// sendLock 을 쥔 채로 부른다.
+    private func backlogLocked(_ now: Double) -> Double {
+        let oldest = waiting.first.map { (now - $0.at) * 1000 } ?? 0
+        return SendPolicy.backlogMs(queuedBytes: queuedBytes, drainBps: burstBps, oldestWaitMs: oldest)
+    }
+
+    /// sendLock 을 쥔 채로 부른다. 작업 하나를 대기열에 올리고 (id, 세대)를 돌려준다.
+    private func enqueueLocked(bytes: Int, now: Double) -> (UInt64, UInt64) {
+        jobSeq &+= 1
+        waiting.append((id: jobSeq, at: now))
+        queuedBytes += bytes
+        return (jobSeq, sendGen)
+    }
+
+    /// sendQueue 에서 작업이 시작될 때. 그 사이 대기열이 비워졌으면 false(그 작업은 건너뛴다).
+    private func beginJob(id: UInt64, gen: UInt64, bytes: Int) -> Bool {
+        sendLock.lock(); defer { sendLock.unlock() }
+        if let i = waiting.firstIndex(where: { $0.id == id }) { waiting.remove(at: i) }
+        if gen != sendGen { queuedBytes = max(0, queuedBytes - bytes); return false }
+        return true
+    }
+
+    /// 보낸 만큼 대기 바이트를 줄인다.
+    private func consumed(_ n: Int) {
+        sendLock.lock(); queuedBytes = max(0, queuedBytes - n); sendLock.unlock()
+    }
+
+    /// 세션이 바뀔 때 대기열과 판단 상태를 처음으로 돌린다.
+    private func resetSendQueue() {
+        sendLock.lock()
+        sendGen &+= 1
+        policy = SendPolicy(videoLimitMs: opts.videoBacklogMs, audioLimitMs: opts.audioBacklogMs)
+        syntheticKeyPending = false
+        sendLock.unlock()
+    }
+
+    /// 인코더(합성 모드면 합성 송출)에 키프레임을 요청한다.
+    private func requestKeyframe() {
+        encoder.requestKeyframe()
+        sendLock.lock(); syntheticKeyPending = true; sendLock.unlock()
     }
 
     // MARK: 오디오 상태 (README «오디오»)
@@ -234,6 +311,7 @@ final class DeckServer {
         self.tag = Packet.tokenTag(token)
         self.udp = try UDPServer(bindHost: opts.bind, port: opts.port)
         self.encoder = H264Encoder(bitrate: opts.bitrate)
+        self.policy = SendPolicy(videoLimitMs: opts.videoBacklogMs, audioLimitMs: opts.audioBacklogMs)
         self.opus = opts.noAudio ? nil : OpusEncoder(kbps: opts.audioKbps)
         self.muter = MacOutputMuter(port: opts.port)
         muter.log = { log($0) }
@@ -310,7 +388,12 @@ final class DeckServer {
             }
             self.audioPackets = 0; self.audioBytes = 0
             if self.opts.verbose {
-                log("↑ \(String(format: "%.2f", Double(bps)/1_000_000))Mbps \(fps)fps enc \(String(format: "%.1f", self.lastEncodeMs))ms \(Int(self.streamSize.width))x\(Int(self.streamSize.height))")
+                self.sendLock.lock()
+                let q = self.backlogLocked(Self.nowSec())
+                let drops = "버림 영상 \(self.droppedFrames) 소리 \(self.droppedAudio) 재전송생략 \(self.skippedNacks)"
+                self.droppedFrames = 0; self.droppedAudio = 0; self.skippedNacks = 0
+                self.sendLock.unlock()
+                log("↑ \(String(format: "%.2f", Double(bps)/1_000_000))Mbps \(fps)fps enc \(String(format: "%.1f", self.lastEncodeMs))ms \(Int(self.streamSize.width))x\(Int(self.streamSize.height)) 대기 \(Int(q))ms \(drops)")
             }
         }
         t.resume()
@@ -350,7 +433,7 @@ final class DeckServer {
             if streaming, vp == clientViewport {
                 sendWelcome()
                 sendDisplays()
-                encoder.requestKeyframe()
+                requestKeyframe()
                 return
             }
             clientViewport = vp
@@ -419,31 +502,15 @@ final class DeckServer {
             udp.send(Packet.frame(.pong, tokenTag: tag, body: w.data))
 
         case .keyframeRequest:
-            encoder.requestKeyframe()
+            requestKeyframe()
 
         case .fragNack:
             // 「그 프레임의 이 조각들만 다시」. 본문: frameId(4) count(2) idx(2)×count
             var r = ByteReader(data, offset: off)
             guard let fid = r.u32(), let n = r.u16(), n > 0 else { return }
-            guard let frame = recentFrames.first(where: { $0.fid == fid }) else {
-                // 이미 버린 프레임이다 — 되살릴 수 없으니 기준점을 새로 준다.
-                if opts.verbose { log("↩︎ NACK fid=\(fid) — 이미 버린 프레임, 키프레임으로 대체") }
-                encoder.requestKeyframe()
-                return
-            }
-            let pace = paceUSec
-            var sent = 0
-            for _ in 0..<n {
-                guard let idx = r.u16(), Int(idx) < frame.packets.count else { break }
-                let pkt = frame.packets[Int(idx)]
-                udp.send(pkt)
-                sentBytes += pkt.count
-                sent += 1
-                // 재전송도 같은 상한을 지킨다 — 안 그러면 복구가 또 버스트가 된다.
-                if pace > 0, sent % 12 == 0 { usleep(pace) }
-            }
-            resentFragments += sent
-            if opts.verbose { log("↩︎ NACK fid=\(fid) 조각 \(sent)개 재전송") }
+            var idxs: [Int] = []
+            for _ in 0..<n { guard let i = r.u16() else { break }; idxs.append(Int(i)) }
+            enqueueResend(fid: fid, indices: idxs)
 
         case .bye:
             log("👋 클라이언트 종료")
@@ -552,10 +619,11 @@ final class DeckServer {
             log("🖥  캡처 \(target.name) \(target.width)x\(target.height)pt (백킹 \(target.pixelWidth)x\(target.pixelHeight)) → 스트림 \(Int(streamSize.width))x\(Int(streamSize.height)) @\(opts.fps)fps, \(opts.bitrate/1_000_000)Mbps (버스트 상한 \((opts.burstBps > 0 ? opts.burstBps : opts.bitrate * 3)/1_000_000)Mbps)")
 
             sessionId = UInt32.random(in: 1...UInt32.max)
+            resetSendQueue()
             streaming = true
             sendWelcome()
             sendDisplays()
-            encoder.requestKeyframe()
+            requestKeyframe()
         } catch {
             log("❌ 스트리밍 시작 실패: \(error)")
         }
@@ -568,6 +636,7 @@ final class DeckServer {
         let wasCapturing = streaming || syntheticTimer != nil
         streaming = false
         sessionId = 0
+        resetSendQueue()
         // 🚨 소리 모드는 세션과 함께 끝난다 — 맥 음소거를 여기서 반드시 되돌린다(BYE·10초 무응답 둘 다 이 길).
         await setAudioMode(.mac, why: reason, force: true)
         injector?.releaseOwnButton()
@@ -600,7 +669,7 @@ final class DeckServer {
                                      viewRect: globalCrop())
 
             sendWelcome()
-            encoder.requestKeyframe()
+            requestKeyframe()
             log("♻️  스트림 재설정 → \(Int(streamSize.width))x\(Int(streamSize.height))")
         } catch {
             log("❌ 재설정 실패: \(error)")
@@ -702,7 +771,7 @@ final class DeckServer {
                                                showsCursor: opts.showsCursor, sourceRect: cropRect)
             injector?.updateGeometry(displayBounds: capture.displayBounds, streamSize: streamSize,
                                      viewRect: globalCrop())
-            encoder.requestKeyframe()
+            requestKeyframe()
             if opts.verbose {
                 log("🔍 보는 영역 → (\(Int(cropRect.minX)),\(Int(cropRect.minY))) \(Int(cropRect.width))x\(Int(cropRect.height))pt")
             }
@@ -780,6 +849,13 @@ final class DeckServer {
         // 새 HELLO 뒤 «다시 확인받기 전»에는 보내지 않는다 — 세션을 가져간 쪽이 오디오를 모르는 옛 클라일 수 있다.
         // (캡처·맥 음소거는 그대로 둬서, 같은 기기의 재접속이면 확인 즉시 소리가 이어진다)
         guard audioLeaseUntil == nil else { return }
+        // 송신 대기열이 소리 기준을 넘었으면 이 패킷은 버린다(영상보다 먼저 물러선다). 소리는 대기열을
+        // 거치지 않고 바로 나가므로 늦어지지는 않지만, 밀린 링크에 바이트를 더 얹지 않으려고 둔다.
+        sendLock.lock()
+        let audioOK = policy.audio(backlogMs: backlogLocked(Self.nowSec()))
+        if !audioOK { droppedAudio += 1 }
+        sendLock.unlock()
+        guard audioOK else { return }
         audioSeq &+= 1
         let p = AudioPacket(sessionId: sessionId, seq: audioSeq, timestamp: timestamp, frames: [opusPacket])
         let pkt = Packet.frame(.audio, tokenTag: tag, body: p.encode())
@@ -816,6 +892,7 @@ final class DeckServer {
     /// 내용은 의미가 없다 — 재는 것은 **조각이 다 도착하는가**이지 그림이 아니다.
     private func startSynthetic() {
         guard syntheticTimer == nil else { sendWelcome(); return }
+        resetSendQueue()
         streaming = true
         streamSize = CGSize(width: 1748, height: 1136)
         sendWelcome()
@@ -826,7 +903,10 @@ final class DeckServer {
         t.setEventHandler { [weak self] in
             guard let self, self.udp.hasPeer else { return }
             n += 1
-            let isKey = n % (self.opts.fps * 2) == 1      // 2초마다 키프레임
+            self.sendLock.lock()
+            let forced = self.syntheticKeyPending; self.syntheticKeyPending = false
+            self.sendLock.unlock()
+            let isKey = n % (self.opts.fps * 2) == 1 || forced   // 2초마다 + 요청받을 때 키프레임
             let bytes = isKey ? self.opts.syntheticKB * 1024 : 2048
             self.sendVideo(Data(count: bytes), isKeyframe: isKey, encodeMs: 1)
         }
@@ -836,9 +916,88 @@ final class DeckServer {
 
     // MARK: 영상 송출
 
+    /// 인코더 콜백(또는 합성 송출)에서 부른다. 대기열 판단만 하고 실제 송신은 [transmitVideo] 가 sendQueue 에서 한다.
     private func sendVideo(_ annexB: Data, isKeyframe: Bool, encodeMs: Double) {
         guard udp.hasPeer else { return }
         lastEncodeMs = encodeMs
+        let now = Self.nowSec()
+        sendLock.lock()
+        let backlog = backlogLocked(now)
+        let admit = policy.video(keyFrame: isKeyframe, backlogMs: backlog)
+        var flushed = 0
+        var logLine: String?
+        if admit != .send {
+            droppedFrames += 1
+            if backlog > policy.videoLimitMs {
+                // 기준을 넘었다 — 아직 시작하지 않은 작업도 전부 버린다. 그 프레임들은 frameId 를 받기 전이라
+                // 클라 쪽에서는 번호가 비지 않는다. 다음에 나가는 영상은 키프레임이다(SendPolicy).
+                flushed = waiting.count
+                droppedFrames += flushed
+                sendGen &+= 1
+                if now - lastDropLog > 5 {
+                    lastDropLog = now
+                    logLine = "⏬ 송신 대기 \(Int(backlog))ms > \(Int(policy.videoLimitMs))ms — 대기 중이던 작업 \(flushed)개와 새 프레임을 버리고 키프레임을 기다린다"
+                }
+            }
+        }
+        let job: (UInt64, UInt64)? = admit == .send ? enqueueLocked(bytes: annexB.count, now: now) : nil
+        sendLock.unlock()
+
+        if let logLine { log(logLine) }
+        if admit == .dropAndRequestKeyframe { requestKeyframe() }
+        guard let (id, gen) = job else { return }
+        sendQueue.async { [weak self] in
+            guard let self, self.beginJob(id: id, gen: gen, bytes: annexB.count) else { return }
+            self.transmitVideo(annexB, isKeyframe: isKeyframe)
+        }
+    }
+
+    /// NACK 재전송을 대기열에 올린다. 재전송도 같은 페이싱·같은 대기열을 지난다.
+    private func enqueueResend(fid: UInt32, indices: [Int]) {
+        guard !indices.isEmpty else { return }
+        let estimate = indices.count * Proto.maxDatagram
+        let now = Self.nowSec()
+        sendLock.lock()
+        let backlog = backlogLocked(now)
+        let ok = policy.resend(backlogMs: backlog)
+        let job: (UInt64, UInt64)? = ok ? enqueueLocked(bytes: estimate, now: now) : nil
+        if !ok { skippedNacks += 1 }
+        sendLock.unlock()
+        guard let (id, gen) = job else {
+            if opts.verbose { log("↩︎ NACK fid=\(fid) — 송신 대기 \(Int(backlog))ms, 재전송 생략") }
+            return
+        }
+        sendQueue.async { [weak self] in
+            guard let self, self.beginJob(id: id, gen: gen, bytes: estimate) else { return }
+            var left = estimate
+            defer { self.consumed(left) }
+            guard let frame = self.recentFrames.first(where: { $0.fid == fid }) else {
+                // 이미 버린 프레임이다 — 되살릴 수 없으니 기준점을 새로 준다.
+                if self.opts.verbose { log("↩︎ NACK fid=\(fid) — 이미 버린 프레임, 키프레임으로 대체") }
+                self.requestKeyframe()
+                return
+            }
+            let pace = self.paceUSec
+            var sent = 0
+            for idx in indices {
+                guard idx < frame.packets.count else { break }
+                let pkt = frame.packets[idx]
+                self.udp.send(pkt)
+                self.sentBytes += pkt.count
+                let c = min(left, pkt.count); left -= c; self.consumed(c)
+                sent += 1
+                // 재전송도 같은 상한을 지킨다 — 안 그러면 복구가 또 버스트가 된다.
+                if pace > 0, sent % 12 == 0 { usleep(pace) }
+            }
+            self.resentFragments += sent
+            if self.opts.verbose { log("↩︎ NACK fid=\(fid) 조각 \(sent)개 재전송") }
+        }
+    }
+
+    /// sendQueue 에서만 부른다. 조각으로 나눠 페이싱하며 보낸다.
+    private func transmitVideo(_ annexB: Data, isKeyframe: Bool) {
+        var left = annexB.count
+        defer { consumed(left) }
         frameId &+= 1
         let fid = frameId
 
@@ -861,8 +1020,8 @@ final class DeckServer {
         //     홈맥(다른 망)   키프레임 완전수신  0/8  · 조각유실 327/1210 (27.0%)
         //   평균 수신은 0.7Mbps 뿐이었다 — 대역폭이 아니라 **순간 버스트**가 원인이다.
         //
-        // ⚠️ 이 sleep 은 인코더 콜백 스레드를 막는다. 큰 키프레임 하나에 수십 ms 가 걸리므로
-        //    그동안 프레임이 밀린다. 깨진 화면보다 낫다고 보고 택한 값이다.
+        // 이 sleep 은 sendQueue 만 막는다(인코더 콜백은 대기열에 넣고 바로 돌아간다). 큰 키프레임 하나에
+        // 수십 ms 가 걸리고 그동안 뒤 프레임은 대기열에서 기다린다. 기다림이 기준을 넘으면 SendPolicy 가 버린다.
         let paceEvery = 12                 // 이 개수마다 한 번 쉰다
         let pace = paceUSec
 
@@ -896,6 +1055,7 @@ final class DeckServer {
         for (idx, pkt) in packets.enumerated() {
             udp.send(pkt)
             sentBytes += pkt.count
+            let c = min(left, pkt.count - Proto.headerSize - fragHeader); left -= c; consumed(c)
             // 임계를 24 → 8 로 낮춘다. 장면 전환에서는 **델타도** 커져서 같이 터진다.
             if total > 8, pace > 0, idx % paceEvery == paceEvery - 1 { usleep(pace) }
         }
