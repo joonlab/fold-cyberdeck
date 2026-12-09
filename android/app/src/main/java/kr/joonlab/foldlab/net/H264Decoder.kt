@@ -42,6 +42,55 @@ class H264Decoder(private val onNeedKeyframe: () -> Unit) {
     @Volatile var framesRendered = 0L; private set
     @Volatile var lastError: String? = null; private set
 
+    /**
+     * 🚨 출력은 **따로 돌아야 한다.** 전에는 `feed` 직후 `dequeueOutputBuffer(0)` 를 한 번만 불렀다.
+     *    디코딩엔 몇 ms 가 걸리니 방금 넣은 프레임은 대개 아직이고, 그 프레임은 **다음 프레임이 올 때** 나갔다.
+     *    맥 캡처는 화면이 바뀔 때만 프레임을 보내므로, 글자 하나 치고 멈추면 그 글자가 디코더에 갇혀 있다가
+     *    **다음 입력 때 같이** 나왔다 — 「뚝뚝 끊긴다」의 한 원인(2026-10-12).
+     *    → 2ms 마다 완성된 출력을 내보내는 스레드. 락은 짧게(타임아웃 0)만 쥔다.
+     */
+    @Volatile var outputPoller = true
+    /** 비교 측정용: `adb shell setprop debug.deck.spsfix 0` 이면 SPS 를 안 고친다(새 디코더부터). */
+    private val spsFix get() = sysprop("debug.deck.spsfix") != "0"
+    private var poller: Thread? = null
+
+    private fun ensurePoller() {
+        if (poller != null) return
+        poller = Thread({
+            var tick = 0
+            while (true) {
+                // 비교 측정용 스위치: `adb shell setprop debug.deck.poll 0` 이면 옛 동작(출력 스레드 끔)
+                if (tick++ % 500 == 0) outputPoller = sysprop("debug.deck.poll") != "0"
+                try {
+                    if (outputPoller) synchronized(lock) { val c = codec; if (started && c != null) drain(c) }
+                    Thread.sleep(2)
+                } catch (_: InterruptedException) { return@Thread
+                } catch (e: IllegalStateException) { /* 코덱이 바뀌는 순간 — 다음 바퀴에 */ }
+            }
+        }, "deck-decoder-out").apply { isDaemon = true; start() }
+    }
+
+    private fun sysprop(k: String): String = runCatching {
+        Class.forName("android.os.SystemProperties").getMethod("get", String::class.java).invoke(null, k) as String
+    }.getOrDefault("")
+
+    // 측정 — 디코더에 넣은 때(presentationTime = 넣은 시각)부터 화면에 낸 때까지
+    private var latSumUs = 0L; private var latMaxUs = 0L; private var latN = 0
+    /** 마지막으로 넣은 시각(µs) — «다음 프레임이 들어와야 나왔다»를 가려낸다 */
+    @Volatile private var lastFeedUs = 0L
+    private var heldN = 0
+    private var latSince = System.nanoTime()
+    private fun noteLatency(us: Long) {
+        latSumUs += us; latN++; if (us > latMaxUs) latMaxUs = us
+        // 50ms 넘게 걸렸는데 방금(5ms 안) 다른 프레임이 들어왔다 → 다음 입력에 밀려 나온 것
+        if (us > 50_000 && System.nanoTime() / 1000 - lastFeedUs < 5_000) heldN++
+        val now = System.nanoTime()
+        if (now - latSince > 3_000_000_000L && latN > 0) {
+            Log.i("DeckLat", "디코드→화면 평균 ${latSumUs / latN / 1000}ms 최대 ${latMaxUs / 1000}ms (${latN}장/3초, 다음입력에밀림 ${heldN})")
+            latSumUs = 0; latMaxUs = 0; latN = 0; heldN = 0; latSince = now
+        }
+    }
+
     fun attachSurface(s: Surface?) = synchronized(lock) {
         if (surface === s) return@synchronized
         surface = s
@@ -60,7 +109,9 @@ class H264Decoder(private val onNeedKeyframe: () -> Unit) {
     }
 
     /** @param au 하나의 액세스 유닛(Annex-B, 키프레임이면 앞에 SPS/PPS 포함) */
-    fun feed(au: ByteArray, isKeyframe: Boolean) = synchronized(lock) {
+    fun feed(auIn: ByteArray, isKeyframe: Boolean) = synchronized(lock) {
+        // 키프레임 앞의 SPS 에 «재정렬 없음»을 써 넣는다 — 안 하면 디코더가 10장(≈340ms)을 쌓아 둔다(SpsFix)
+        val au = if (isKeyframe && spsFix) SpsFix.patchAu(auIn) else auIn
         val s = surface ?: return@synchronized
         if (width <= 0 || height <= 0) return@synchronized
 
@@ -76,10 +127,15 @@ class H264Decoder(private val onNeedKeyframe: () -> Unit) {
                 fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
                 val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                val ll = runCatching { c.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    .isFeatureSupported(android.media.MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) }.getOrNull()
+                Log.i("DeckLat", "SPS ${sps.joinToString("") { "%02x".format(it) }} (고침=$spsFix)")
+                Log.i("DeckLat", "디코더 ${c.name} · FEATURE_LowLatency=$ll")
                 c.configure(fmt, s, null, 0)
                 c.start()
                 codec = c
                 started = true
+                ensurePoller()
                 lastError = null
             } catch (e: Exception) {
                 lastError = "디코더 시작 실패: ${e.message}"
@@ -101,7 +157,8 @@ class H264Decoder(private val onNeedKeyframe: () -> Unit) {
                     return@synchronized
                 }
                 buf.put(au)
-                c.queueInputBuffer(idx, 0, au.size, System.nanoTime() / 1000,
+                lastFeedUs = System.nanoTime() / 1000
+                c.queueInputBuffer(idx, 0, au.size, lastFeedUs,
                     if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
             }
             drain(c)
@@ -127,7 +184,10 @@ class H264Decoder(private val onNeedKeyframe: () -> Unit) {
         while (true) {
             val o = c.dequeueOutputBuffer(info, 0)
             when {
-                o >= 0 -> { c.releaseOutputBuffer(o, true); framesRendered++ }
+                o >= 0 -> {
+                    noteLatency(System.nanoTime() / 1000 - info.presentationTimeUs)
+                    c.releaseOutputBuffer(o, true); framesRendered++
+                }
                 o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
                 else -> return
             }

@@ -64,7 +64,7 @@ fun BoxScope.FloatingDock(
     onChip: (String) -> Unit = {},
     serverName: String? = null,
     connected: Boolean = false,
-    onServerTap: () -> Unit = {},
+    serverMenu: ServerMenu = { _, _ -> },
     /** 보고 있는 맥 화면의 짧은 이름. 화면이 하나뿐이면 null. */
     displayName: String? = null,
     onDisplayTap: () -> Unit = {}
@@ -191,14 +191,16 @@ fun BoxScope.FloatingDock(
                     //    **같은 칩이 두 번** 나왔다(2026-09-23 스크린샷으로 발견).
                     //    이 랩에서 이미 데인 형태다 — 같은 판단이 두 곳에 있으면 반드시 어긋난다.
                     //    그러니 그릴 것은 전부 `chips` 가 정하고, 독은 **그리기만** 한다.
-                    if (serverName != null) ServerTag(serverName, connected, onServerTap)
+                    if (serverName != null) ServerTag(serverName, connected, serverMenu)
                     if (displayName != null) DisplayTag(displayName, onDisplayTap)
                     if (serverName != null || displayName != null) {
                         Box(Modifier.width(1.dp).height(16.dp).background(DeckColors.trackballRim))
                     }
                     chips.forEach { c ->
                         DockChip(c.label, c.on,
-                                 Modifier.widthIn(min = 44.dp).testTag("chip:" + c.id)) { onChip(c.id) }
+                                 Modifier.widthIn(min = 44.dp).testTag("chip:" + c.id),
+                                 enabled = c.enabled,
+                                 onLongClick = if (c.hold) ({ onChip(c.id + CHIP_HOLD) }) else null) { onChip(c.id) }
                     }
                 }
 
@@ -229,17 +231,23 @@ private fun DockChip(
     label: String,
     on: Boolean,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
+    val long = rememberUpdatedState(onLongClick)
     Box(
         modifier
             .clip(RoundedCornerShape(5.dp))
             .background(if (on) DeckColors.accent else DeckColors.keycap)
-            .pointerInput(label) { detectTapGestures { onClick() } }
+            .pointerInput(label, onLongClick != null) {
+                if (onLongClick != null) detectTapGestures(onLongPress = { long.value?.invoke() }) { onClick() }
+                else detectTapGestures { onClick() }
+            }
             .padding(horizontal = 9.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(label, color = if (on) DeckColors.bg else DeckColors.text,
+        Text(label, color = when { on -> DeckColors.bg; enabled -> DeckColors.text; else -> DeckColors.textDim },
              fontSize = 11.sp, fontFamily = FontFamily.Monospace,
              fontWeight = FontWeight.Bold, maxLines = 1)
     }

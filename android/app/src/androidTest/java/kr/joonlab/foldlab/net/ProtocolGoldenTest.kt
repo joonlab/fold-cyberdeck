@@ -82,4 +82,71 @@ class ProtocolGoldenTest {
         val u = InputBatch().mouse(false, 1, MacFlags.COMMAND)
         assertEquals(1 shl 1, u.maskClear)
     }
+
+    // ── 오디오 (2026-11-08) — 상수가 deckd 와 같은지는 run.sh golden, 상수를 이 파일의 코드가 그대로 만드는지는 여기서
+
+    @Test
+    fun A01_WELCOME_꼬리를_읽는다() {
+        val b = hex(AudioGolden.AUDIO_GOLDEN_WELCOME)
+        assertEquals(19, b.size)
+        val c = AudioCaps.decodeWelcome(b, 0, b.size)!!
+        assertEquals(AudioCaps(AudioCaps.CAN_STREAM or AudioCaps.CAN_MUTE_MAC, 1, 2, 48_000L, 20), c)
+        assertTrue(c.playable && c.canMuteMac)
+        // 앞 11바이트(기존 WELCOME)에 꼬리를 붙인 것이 골든 그대로
+        assertEquals(AudioGolden.AUDIO_GOLDEN_WELCOME, b.copyOf(11).toHex() + c.encode().toHex())
+    }
+
+    @Test
+    fun A02_옛_WELCOME_11바이트는_오디오_없음() {
+        val b = hex(AudioGolden.AUDIO_GOLDEN_WELCOME)
+        assertNull(AudioCaps.decodeWelcome(b, 0, 11))
+        assertNull(AudioCaps.decodeWelcome(b, 0, 18))
+        // 헤더 뒤 오프셋
+        val withHdr = ByteArray(16) + b
+        assertEquals(48_000L, AudioCaps.decodeWelcome(withHdr, 16, withHdr.size)?.sampleRate)
+    }
+
+    @Test
+    fun A03_AUDIO_MODE_본문() {
+        assertEquals(AudioGolden.AUDIO_GOLDEN_AUDIO_MODE, byteArrayOf(AudioMode.Device.wire.toByte()).toHex())
+        assertEquals(listOf(0, 1, 2), AudioMode.entries.map { it.wire })
+        assertEquals(AudioMode.Mac, AudioMode.of(9))
+        assertEquals(AudioMode.Device, AudioMode.Mac.next())
+        assertEquals(AudioMode.Both, AudioMode.Device.next())
+        assertEquals(AudioMode.Mac, AudioMode.Both.next())
+        // 헤더까지: 타입 0x70
+        val f = Proto.frame(Proto.AUDIO_MODE, ByteArray(8), byteArrayOf(1))
+        assertEquals(17, f.size); assertEquals(0x70.toByte(), f[5])
+    }
+
+    @Test
+    fun A04_AUDIO_STATE_왕복() {
+        val b = hex(AudioGolden.AUDIO_GOLDEN_AUDIO_STATE)
+        val st = AudioState.decode(b, 0, b.size)!!
+        assertEquals(AudioState(1, AudioState.STREAMING or AudioState.MAC_MUTED, 96), st)
+        assertTrue(st.streaming && st.macMuted && !st.muteFailed && !st.unavailable)
+        assertEquals(AudioMode.Device, st.applied)
+        assertEquals(AudioGolden.AUDIO_GOLDEN_AUDIO_STATE, st.encode().toHex())
+        assertNull(AudioState.decode(b, 0, 3))
+    }
+
+    @Test
+    fun A05_AUDIO_왕복_프레임_경계() {
+        val b = hex(AudioGolden.AUDIO_GOLDEN_AUDIO)
+        val p = AudioPacket.decode(b, 0, b.size)!!
+        assertEquals(0xA1B2C3D4.toInt(), p.sessionId)
+        assertEquals(-1, p.seq)                         // 0xFFFFFFFF — 랩 직전
+        assertEquals(0x00012C00, p.timestamp)
+        assertEquals(1, p.codec)
+        assertEquals(listOf("fcfffe", "fc01"), p.frames.map { it.toHex() })
+        assertEquals(AudioGolden.AUDIO_GOLDEN_AUDIO, p.encode().toHex())
+        // 잘린 패킷은 null — 반쪽 프레임을 디코더에 넣지 않는다
+        assertNull(AudioPacket.decode(b, 0, b.size - 1))
+        assertNull(AudioPacket.decode(b, 0, 13))
+    }
+
+    @Test
+    fun A06_OpusHead_는_19바이트_RFC7845() {
+        assertEquals("4f707573486561640102000080bb000000" + "0000", AudioPlayer.opusHead().toHex())
+    }
 }
