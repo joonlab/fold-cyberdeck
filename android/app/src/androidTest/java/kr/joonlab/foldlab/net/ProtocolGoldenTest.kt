@@ -147,6 +147,6 @@ class ProtocolGoldenTest {
 
     @Test
     fun A06_OpusHead_는_19바이트_RFC7845() {
-        assertEquals("4f707573486561640102000080bb000000" + "0000", AudioPlayer.opusHead().toHex())
+        assertEquals("4f7075734865616401" + "02000080bb000000" + "0000", AudioPlayer.opusHead().toHex())
     }
 }
