@@ -53,6 +53,10 @@
 - **맥 여러 대·보조 모니터 전환** — 서버 태그로 맥을, 디스플레이 태그로 화면을 고릅니다.
 - **상주와 권한 유지** — launchd로 상주하고, 자체 서명 인증서로 서명해 재빌드해도 macOS 권한(TCC)이 유지됩니다.
 - **끊기면 캡처 정지** — 폰이 BYE를 보내거나 10초간 패킷이 없으면 화면 캡처를 멈춥니다.
+- **맥 소리 받기** — 소리를 맥에서 낼지, 폰으로 받을지, 둘 다일지 고릅니다. 맥은 ScreenCaptureKit 오디오를 Opus(48kHz 스테레오, 20ms)로 보내고, 폰은 적응형 지터 버퍼로 재생합니다. «이 기기로»를 고르면 맥 스피커를 잠시 음소거하고 끝나면 원래 값으로 되돌립니다.
+- **맥 배열 블루투스 키보드** — 폰에 붙인 물리 키보드의 키를 키코드로 보내 한글·일본어 조합을 맥 입력기에 맡깁니다. ^Space로 맥 입력 소스를 바꾸고, ⌘⌥^⇧는 쥔 동안만 눌린 상태로 둡니다. 폰 전체에서 맥 습관 단축키를 쓰는 접근성 서비스 「맥 단축키」도 들어 있습니다.
+- **디코드 지연 단축** — SPS에 «재정렬 없음»을 써 넣어 폰 디코더가 프레임을 쌓아 두지 않게 했습니다. 디코드에서 화면까지 340ms가 40ms가 됐습니다.
+- **iPhone·iPad 판** — `ios/` 에 SwiftUI 판이 있습니다. 같은 deckd 에 붙고 프로토콜 파일은 deckd 것을 그대로 복사해 씁니다. 실기기 설치는 아직 확인하지 않았습니다.
 
 ## 구조
 
@@ -80,6 +84,7 @@ flowchart LR
 |---|---|
 | `android/` | 폰 앱 FoldLab. Kotlin + Jetpack Compose, 계측 테스트 포함. 자세한 설계·함정은 [`android/README.md`](android/README.md) |
 | `mac/` | 맥 서버 deckd. 순수 Swift, 외부 의존성 없음. 권한·서명·네트워크 함정은 [`mac/README.md`](mac/README.md) |
+| `ios/` | iPhone·iPad 앱(SwiftUI, xcodegen). 빌드·서버 목록 설정은 [`ios/README.md`](ios/README.md) |
 | `docs/` | 목업 HTML(`mockups/`)과 렌더한 PNG(`images/`) |
 | `config.example.properties` | 폰 앱 설정 예시 |
 
