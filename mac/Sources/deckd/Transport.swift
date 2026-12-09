@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import DeckCore
 
 /// UDP 단일 소켓 서버.
 ///
@@ -138,4 +139,22 @@ final class UDPServer {
 struct DeckError: Error, CustomStringConvertible {
     let description: String
     static func msg(_ s: String) -> DeckError { DeckError(description: s) }
+}
+
+/// 지금 올라와 있는 IPv4 인터페이스(이름·주소). 바인딩 주소 고르기([BindAddress.decide])에 쓴다.
+func ipv4Interfaces() -> [BindAddress.Interface] {
+    var head: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&head) == 0, let first = head else { return [] }
+    defer { freeifaddrs(head) }
+    var out: [BindAddress.Interface] = []
+    for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+        let ifa = p.pointee
+        guard let sa = ifa.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET),
+              ifa.ifa_flags & UInt32(IFF_UP) != 0 else { continue }
+        var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+        out.append(BindAddress.Interface(name: String(cString: ifa.ifa_name), ipv4: String(cString: buf)))
+    }
+    return out
 }

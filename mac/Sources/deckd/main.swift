@@ -2,6 +2,7 @@ import Foundation
 import CoreGraphics
 import CoreMedia
 import AppKit
+import DeckCore
 
 // ─────────────────────────────────────────────────────────────────────────────
 // deckd — 폴드8 사이버덱의 맥 쪽 서버
@@ -10,7 +11,10 @@ import AppKit
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct Options {
-    var bind = "0.0.0.0"
+    /// `--bind` 로 받은 값. nil 이면 [BindAddress.decide] 가 Tailscale 주소(없으면 127.0.0.1)를 고른다.
+    var bindExplicit: String? = nil
+    /// 실제로 연 주소. 진입점에서 [BindAddress.decide] 결과로 채운다.
+    var bind = BindAddress.loopback
     var port: UInt16 = 8790
     var token = ""
     var fps = 30
@@ -54,7 +58,7 @@ func parseArgs() -> Options {
     var it = CommandLine.arguments.dropFirst().makeIterator()
     while let a = it.next() {
         switch a {
-        case "--bind":      o.bind = it.next() ?? o.bind
+        case "--bind":      o.bindExplicit = it.next()
         case "--port":      o.port = UInt16(it.next() ?? "") ?? o.port
         case "--token":     o.token = it.next() ?? ""
         case "--fps":       o.fps = Int(it.next() ?? "") ?? o.fps
@@ -79,7 +83,8 @@ func parseArgs() -> Options {
             deckd — 폴드8 사이버덱 맥 서버
 
             사용법: deckd [옵션]
-              --bind <ip>        바인딩 주소 (기본 0.0.0.0. Tailscale 주소를 주면 그 인터페이스만 연다)
+              --bind <ip>        바인딩 주소 (기본: Tailscale 주소 100.64.0.0/10, 없으면 127.0.0.1)
+                                 0.0.0.0 을 주면 모든 인터페이스에서 받는다 — 경고를 찍는다
               --port <n>         UDP 포트 (기본 8790)
               --token <str>      공유 토큰. 없으면 ~/.config/deckd/token 을 읽고, 그것도 없으면 생성한다
               --fps <n>          목표 프레임레이트 (기본 30)
@@ -900,7 +905,7 @@ final class DeckServer {
 
 // MARK: - 진입점
 
-let opts = parseArgs()
+var opts = parseArgs()
 
 if opts.printGolden {
     print(DisplayList.goldenHex)
@@ -942,6 +947,11 @@ if opts.listDisplays {
     }
     dispatchMain()
 }
+
+// 바인딩 주소를 정한다 — 기본은 Tailscale 주소, 0.0.0.0 은 명시했을 때만(BindAddress).
+let bindDecision = BindAddress.decide(explicit: opts.bindExplicit, interfaces: ipv4Interfaces())
+opts.bind = bindDecision.address
+bindDecision.warnings.forEach { log($0) }
 
 let token = loadOrCreateToken(opts.token)
 
