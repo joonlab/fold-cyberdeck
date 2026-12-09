@@ -232,6 +232,9 @@ class H264Decoder(private val onNeedKeyframe: () -> Unit) {
         try { codec?.release() } catch (_: Exception) {}
         codec = null
         started = false
+        // 출력 스레드도 같이 멈춘다 — 안 그러면 끊긴 뒤에도 2ms 마다 깨어나 배터리를 쓴다.
+        // 다음 feed 가 디코더를 다시 만들 때 ensurePoller 가 새로 띄운다.
+        poller?.interrupt(); poller = null
     }
 
     companion object { private const val TAG = "DeckDecoder" }
