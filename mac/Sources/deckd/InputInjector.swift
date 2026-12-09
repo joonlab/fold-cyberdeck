@@ -57,7 +57,26 @@ final class InputInjector {
     func keyDown(_ code: UInt16, flags: UInt32) { key(code, down: true, flags: flags) }
     func keyUp(_ code: UInt16, flags: UInt32) {
         key(code, down: false, flags: flags)
-        if flags != 0 { clearStickyFlags() }
+        // 물리 키보드로 ⌘ 를 «쥐고» 있는 동안은 지우지 않는다 — 지우면 ⌘Tab 전환기가 Tab 을 떼는 순간 닫힌다.
+        if flags != 0 && heldMods == 0 { clearStickyFlags() }
+    }
+
+    /// 모디파이어 키 자체의 가상키코드 → 플래그. 폰의 물리 키보드가 ⌘·⌥·^·⇧·fn 을 «누르고 뗀다».
+    static let modifierFlag: [UInt16: UInt32] = [
+        0x37: 0x00100000, 0x36: 0x00100000,   // ⌘ 왼/오
+        0x38: 0x00020000, 0x3C: 0x00020000,   // ⇧
+        0x3A: 0x00080000, 0x3D: 0x00080000,   // ⌥
+        0x3B: 0x00040000, 0x3E: 0x00040000,   // ^
+        0x3F: 0x00800000,                      // fn
+    ]
+    /// 폰이 지금 «쥐고 있다»고 알려 온 모디파이어(물리 키보드). 화면 키보드의 칩 ⌘ 는 여기 안 들어온다.
+    private var heldMods: UInt32 = 0
+
+    /// 연결이 끊기면 쥔 채로 남은 모디파이어를 놓는다 — 안 그러면 맥 전체가 ⌘ 눌린 상태로 남는다.
+    func releaseHeldModifiers() {
+        guard heldMods != 0 else { return }
+        heldMods = 0
+        clearStickyFlags()
     }
 
     /// 🚨 posting 한 키의 모디파이어 플래그가 **이벤트 소스 상태에 남는다.**
@@ -74,9 +93,82 @@ final class InputInjector {
     }
 
     private func key(_ code: UInt16, down: Bool, flags: UInt32) {
+        // 입력 소스 전환은 키로 주입하지 않고 직접 바꾼다(InputSources 참조). 누를 때 한 번만.
+        let mods = flags & 0x001E_0000   // ⇧^⌥⌘ (fn·숫자패드 제외)
+        if code == 0x31 && mods == 0x0004_0000 {           // ^Space
+            if down { DispatchQueue.main.async { log("🌐 입력 소스 → \(InputSources.cycle())"); KoreanInputState.refresh() } }
+            return
+        }
+        if code == 0x39 {                                   // CapsLock = 한/영
+            if down { endComposing() }
+            if down { DispatchQueue.main.async { log("🌐 한/영 → \(InputSources.toggleKorean())"); KoreanInputState.refresh() } }
+            return
+        }
+        if Self.modifierFlag[code] == nil, composeHangul(code, down: down, flags: flags) { return }
         guard let e = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(code), keyDown: down) else { return }
+        if let bit = Self.modifierFlag[code] {
+            // 모디파이어는 keyDown 이 아니라 flagsChanged 다. 플래그는 폰이 보낸 «지금 쥔 전체»를 믿는다
+            // (폰 metaState 기준이라 왼/오 ⌘ 를 겹쳐 쥐어도 하나를 뗄 때 다 풀리지 않는다).
+            let all = Self.modifierFlag.values.reduce(0, |)
+            heldMods = flags & all
+            if down { heldMods |= bit }
+            e.type = .flagsChanged
+            e.flags = CGEventFlags(rawValue: UInt64(heldMods))
+            e.post(tap: .cghidEventTap)
+            return
+        }
+        // 떼기 패킷을 잃었으면 다음 키의 플래그가 진실이다 — 폰이 이미 놓은 모디파이어는 우리도 놓는다.
+        heldMods &= flags
         e.flags = CGEventFlags(rawValue: UInt64(flags))
         e.post(tap: .cghidEventTap)
+    }
+
+    // MARK: - 한글 조합 (HangulComposer 참조)
+
+    private let hangul = HangulComposer()
+    /// 화면에 «조합 중»으로 넣어 둔 글자 수(0/1) — 바뀌면 이만큼 지우고 다시 넣는다
+    private var shownComposing = 0
+    /// 조합기가 먹은 키 — 떼기(keyUp)도 먹는다
+    private var composedKeys = Set<UInt16>()
+
+    /// true = 조합기가 처리했다(키를 주입하지 않는다).
+    private func composeHangul(_ code: UInt16, down: Bool, flags: UInt32) -> Bool {
+        if !down { return composedKeys.remove(code) != nil }
+        let cmdish = flags & 0x001C_0000 != 0           // ^⌥⌘
+        if KoreanInputState.isKorean, !cmdish,
+           let j = HangulComposer.jamo(forKeyCode: code, shift: flags & 0x0002_0000 != 0) {
+            let out = hangul.input(j)
+            replaceShown(with: out + hangul.composing)
+            shownComposing = hangul.composing.count
+            composedKeys.insert(code)
+            return true
+        }
+        if code == 0x33, !cmdish, hangul.hasComposing {   // ⌫ — 조합 중이면 한 조각만 지운다(맥 입력기와 같게)
+            _ = hangul.backspace()
+            replaceShown(with: hangul.composing)
+            shownComposing = hangul.composing.count
+            composedKeys.insert(code)
+            return true
+        }
+        // 그 밖의 키(스페이스·엔터·방향키·단축키…) — 조합 중인 글자는 이미 앱에 들어가 있으니 놓기만 한다
+        endComposing()
+        return false
+    }
+
+    /// 화면의 조합 중 글자를 지우고 [s] 를 넣는다.
+    private func replaceShown(with s: String) {
+        for _ in 0..<shownComposing { tap(0x33) }
+        if !s.isEmpty { text(s) }
+    }
+
+    func endComposing() { hangul.reset(); shownComposing = 0 }
+
+    private func tap(_ code: CGKeyCode) {
+        for down in [true, false] {
+            guard let e = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: down) else { continue }
+            e.flags = []
+            e.post(tap: .cghidEventTap)
+        }
     }
 
     /// 유니코드 문자열을 그대로 밀어 넣는다. 한글 조합처럼 가상키코드로 표현하기 곤란한 입력용.
@@ -154,8 +246,24 @@ final class InputInjector {
     /// 이벤트 자신의 location 필드는 그대로 전달되므로 앱의 히트테스트는 정확하다.
     private func postMove(to p: CGPoint) {
         guard pressed >= 0 else {
-            // 단순 이동: warp 만. 이동 이벤트를 보태면 오히려 좌표가 깨진다.
+            // 단순 이동도 mouseMoved 를 보낸다 — 🚨 warp 만 하면 앱이 «커서가 왔다»를 모른다.
+            //    hover 강조·툴팁·Dock 확대·링크 밑줄·메뉴바 자동 표시가 전부 안 됐다(2026-10-12).
+            //    이벤트가 커서를 가속으로 밀어도 바로 뒤 warp 가 되잡는다 — 드래그와 같은 방식.
+            //    쥔 모디파이어를 싣는다(⌘ 쥐고 hover = 링크 미리보기 등).
+            if let e = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left) {
+                e.setIntegerValueField(.mouseEventDeltaX, value: 0)
+                e.setIntegerValueField(.mouseEventDeltaY, value: 0)
+                e.flags = CGEventFlags(rawValue: UInt64(heldMods))
+                // ★ HID 탭이어야 한다 — 세션 탭으로 넣으면 커서는 안 밀리지만 Dock 이 반응하지 않았다
+                //   (2026-10-12 화면 캡처 비교: warp 만 ✗ · 세션 ✗ · HID ✓ 확대+이름표). 착지 오차는 셋 다 0~1pt.
+                switch Self.moveTap {
+                case "session": e.post(tap: .cgSessionEventTap)
+                case "none": break
+                default: e.post(tap: .cghidEventTap)
+                }
+            }
             CGWarpMouseCursorPosition(p)
+            checkLanding(p)
             return
         }
         // 드래그: 앱이 받을 좌표는 이벤트에 실어 보내고, 시스템 커서는 warp 로 되잡는다.
@@ -173,6 +281,28 @@ final class InputInjector {
         CGWarpMouseCursorPosition(p)
     }
 
+    /// 이동 이벤트가 커서를 밀어내지 않는지 표본 검사 — 40번에 한 번, 50ms 뒤 실제 위치를 잰다.
+    /// 2pt 넘게 어긋나면 로그(«이벤트 + warp» 방식이 깨졌다는 뜻).
+    private var moveCount = 0
+    /// 비교 시험용 — `~/.config/deckd/move-tap` 에 hid(기본) / session / none. 첫 줄 끝에 « log» 를 붙이면 표본마다 기록.
+    static let moveTapLine: String = (try? String(contentsOfFile: NSHomeDirectory() + "/.config/deckd/move-tap", encoding: .utf8))?
+        .split(separator: "\n").first.map(String.init) ?? "hid"
+    static var moveTap: String { String(moveTapLine.split(separator: " ").first ?? "hid") }
+    static let landingLogAll = moveTapLine.hasSuffix(" log")
+    private func checkLanding(_ p: CGPoint) {
+        moveCount += 1
+        guard moveCount % 40 == 0 else { return }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            // 🚨 50ms 전 목표(p)가 아니라 **지금의 최신 목표**와 비교한다 — 그 사이 계속 움직이면
+            //    정상이어도 «어긋남»으로 찍혔다(첫판 검사기의 거짓 경보, 2026-10-12).
+            self.lock.lock(); let p = self.cursor; self.lock.unlock()
+            guard let now = CGEvent(source: nil)?.location else { return }
+            let d = hypot(now.x - p.x, now.y - p.y)
+            if d > 2 { log("⚠️ 커서 어긋남 \(Int(d))pt (\(Self.moveTap)) — 목표 (\(Int(p.x)),\(Int(p.y))) 실제 (\(Int(now.x)),\(Int(now.y)))") }
+            else if Self.landingLogAll || self.moveCount % 400 == 0 { log("🖱 커서 착지 확인 (오차 \(String(format: "%.1f", d))pt, \(Self.moveTap))") }
+        }
+    }
+
     /// 현재 눌려 있는 버튼(없으면 -1). 드래그 판정에 쓴다.
     private var pressed: Int = -1
     /// 누를 때 실은 모디파이어(⌘-클릭 등). 드래그·떼기가 **같은 값**을 쓴다 — ⌥-드래그(복사)가 중간에 풀리지 않게.
@@ -183,6 +313,7 @@ final class InputInjector {
 
     /// `flags` 는 디코더가 이미 ⇧^⌥⌘ 로 걸러 준 값이다([InputEvent.clickModifierMask]).
     func mouseDown(_ button: UInt8, flags: UInt32 = 0) {
+        endComposing()                 // 클릭하면 커서가 옮겨 간다 — 조합을 이어 붙이면 엉뚱한 글자를 지운다
         lock.lock(); let p = cursor; lock.unlock()
         CGWarpMouseCursorPosition(p)   // 눌리는 지점을 확실히 맞춘다(이벤트는 커서를 안 옮긴다)
         let now = Date()

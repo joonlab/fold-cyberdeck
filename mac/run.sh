@@ -199,6 +199,22 @@ PL
     IS=$("$D/.build/release/deckd" --decode-input "$IH" 2>/dev/null || "$D/.build/debug/deckd" --decode-input "$IH")
     if [ -n "$IH" ] && [ "$IS" = "$ID" ]; then echo "✅ INPUT 골든 일치 — $IS"
     else echo "❌ INPUT 골든 불일치"; echo "  hex   : $IH"; echo "  swift : $IS"; echo "  kotlin: $ID"; BAD=1; fi
+    # 오디오(2026-11-08) — deckd --print-audio-golden 의 `이름=hex` 를 클라 쪽 상수 `AUDIO_GOLDEN_<이름> = "hex"` 와 대조한다.
+    #   폰(Protocol.kt)·DeckView(main.swift) 둘 다 본다. 상수가 아직 없으면 ⚠️(실패 아님 — 오디오를 아직 안 붙인 클라),
+    #   있는데 다르면 ❌. iOS 는 Protocol.swift 를 통째로 복사하므로 ios/golden.sh 의 cmp 가 같은 일을 한다.
+    DV="${DECKVIEW_MAIN:-}"   # 선택: 맥용 클라이언트(DeckView) main.swift 경로. 이 레포에는 없다.
+    AG=$("$D/.build/release/deckd" --print-audio-golden 2>/dev/null || "$D/.build/debug/deckd" --print-audio-golden)
+    for SRC in "$KT" "$DV"; do
+      [ -f "$SRC" ] || continue
+      NAME=$(basename "$(dirname "$SRC")")/$(basename "$SRC")
+      while IFS='=' read -r k v; do
+        [ -n "$k" ] || continue
+        CV=$(grep -oE "AUDIO_GOLDEN_${k} *= *\"[0-9a-f]*\"" "$SRC" | head -1 | sed -E 's/.*"([0-9a-f]*)"/\1/')
+        if [ -z "$CV" ]; then echo "⚠️  오디오 골든 $k — $NAME 에 아직 없음 (AUDIO_GOLDEN_$k)"
+        elif [ "$CV" = "$v" ]; then echo "✅ 오디오 골든 $k 일치 — $NAME"
+        else echo "❌ 오디오 골든 $k 불일치 — $NAME"; echo "  swift : $v"; echo "  client: $CV"; BAD=1; fi
+      done <<< "$AG"
+    done
     exit $BAD ;;
 
   tcc)  # 권한이 «지금 이 바이너리»에 실제로 붙어 있는지 본다.

@@ -109,7 +109,7 @@ ad-hoc 서명이면 **배포할 때마다 이 작업이 필요하다** — 그�
   (`cert.pem`·`key.pem`·`deckd-sign.p12`·`p12.pw`)를 복사해 온 뒤 `sign-setup` 을 돌린다.
 - 키는 **deckd 전용 키체인**(`~/Library/Keychains/deckd-signing.keychain-db`)에 있고, 암호는 `signing/keychain.pw`(0600).
   ssh 에서도 서명된다(`set-key-partition-list` 로 GUI 허용 창을 없앴다).
-- ⚠️ **이 키로 서명한 것은 무엇이든 deckd 의 두 권한을 물려받는다.** 키를 다른 곳에 두지 말 것.
+- ⚠️ **이 키로 서명한 것은 무엇이든 deckd 의 두 권한을 그대로 얻는다.** 키를 다른 곳에 두지 말 것.
 - 신원이 없으면 경고를 찍고 ad-hoc 으로 남는다(빌드는 성공).
 
 **실측 (노트북·홈맥)** — 인증서 기반으로 ⊖⊕ 한 번 → 소스를 일부러 바꿔 cdhash 가 바뀐 빌드를 install
@@ -127,6 +127,8 @@ ad-hoc 서명이면 **배포할 때마다 이 작업이 필요하다** — 그�
 ## 🚨 같은 랜이 아니면 — 키프레임이 통째로 깨진다
 
 2026-09-23 실측. 노트북(같은 랜)은 완벽한데 홈맥만 「미션컨트롤 뒤 앱을 고르면 화면이 깨진다」였다.
+
+> 📌 2026-10-12 재측정: 폰↔원격 맥 RTT **평균 7ms**(Tailscale). 아래 «국제 구간» 표는 9/23 당시 측정 기록이다.
 
 | | 노트북 (같은 랜, RTT 6~9ms) | 홈맥 (국제 구간, RTT 58ms) |
 |---|---|---|
@@ -191,6 +193,9 @@ ad-hoc 서명이면 **배포할 때마다 이 작업이 필요하다** — 그�
 --print-protocol-golden  DISPLAYS 골든 바이트열 (run.sh golden 이 폰 쪽과 대조)
 --dry-input        입력을 주입하지 않고 푼 결과(클릭 모디파이어 포함)·절대좌표 환산만 로그로 (검증용)
 --decode-input <hex>  INPUT 배치 본문을 풀어 한 줄로 (run.sh golden 이 폰 인코더와 대조)
+--no-audio         소리 송출을 끈다 (아래 «오디오»)
+--audio-kbps <n>   Opus 목표 비트레이트 (기본 96)
+--print-audio-golden  오디오 패킷 골든 `이름=hex` (run.sh golden 이 클라 상수와 대조)
 -v                 프레임·입력 로그
 ```
 
@@ -264,7 +269,41 @@ macOS 의 더블클릭은 별도 이벤트가 아니라 **`kCGMouseEventClickSta
 
 폰에서 ⌘·opt·^·⇧ 를 켜고 클릭하면 **그 클릭에** 모디파이어가 실린다. INPUT 종류 `9 mouseDownMods` · `10 mouseUpMods`(u8 button · u32 flags)는
 **모디파이어가 있을 때만** 쓰고, 평범한 클릭은 옛 5/6 그대로다. 서버는 ⇧^⌥⌘ 외 비트를 버리고, 드래그·떼기는 누를 때의 flags 를 쓴다.
-모든 마우스 이벤트는 flags 를 **명시**한다 — 비우면 소스에 고착된 Control 을 물려받아 좌클릭이 우클릭이 된다(9/22 사고).
+모든 마우스 이벤트는 flags 를 **명시**한다 — 비우면 소스에 고착된 Control 이 함께 실려 좌클릭이 우클릭이 된다(9/22 사고).
+
+## 물리 키보드 — 쥔 모디파이어와 입력 소스 (2026-10-12)
+
+폰에 붙인 맥 배열 키보드가 ⌘·⌥·^·⇧·fn 을 **누르고 뗀다**(가상키 0x36~0x3F). deckd 는:
+
+- 모디파이어 키는 `flagsChanged` 로 주입하고 `heldMods` 로 들고 있는다. **쥐고 있는 동안엔 `clearStickyFlags` 를 하지 않는다** —
+  하면 ⌘Tab 전환기가 Tab 을 떼는 순간 닫힌다. 다음 키의 플래그가 «이미 놓았다»고 하면 따라 놓는다(떼기 패킷 유실 대비).
+  접속이 바뀌거나 끊기면 `releaseHeldModifiers()`.
+- **^Space 는 주입하지 않고 `InputSources.cycle()` 로 입력 소스를 직접 바꾼다**(TIS, 메인 큐) —
+  합성 ^Space 는 맥이 입력 소스 단축키로 받지 않았다(2026-10-12 실측, 두 번 보내도 ABC 그대로).
+
+🚨 **배포는 `./run.sh build && ./run.sh install`** — `restart` 는 상주본(`~/.local/bin/deckd`)을 바꾸지 않는다.
+이걸로 «고쳤는데 안 된다»를 한 번 겪었다(9/24 판이 계속 돌고 있었다). 확인: `cmp ~/.local/bin/deckd .build/release/deckd`.
+
+## 프레임레이트 — 노트북·홈맥 모두 60fps · 16Mbps (2026-10-12)
+
+`~/.config/deckd/args` 에 `--fps 60` · `--bitrate 16000000` (두 맥 같음). 30fps 는 꽉 찬 88장/3초로 병목이었다.
+화면 캡처는 **바뀔 때만** 프레임을 내므로 실측 장수는 화면 변화에 따라 42~60fps 다.
+
+⚠️ «끊겨 보인다»의 **큰 원인은 폰 디코더 쪽이었다**(340ms → 40ms) — foldlab README «디코더가 10장을 쌓아 뒀다» 절.
+VideoToolbox SPS 에 VUI 가 없어서다. 폰이 고쳐 쓰고 있으니 deckd 는 그대로 둬도 된다.
+
+## 한국어 입력 소스일 때 deckd 가 두벌식 조합 (2026-10-12)
+
+맥 2벌식은 마지막 글자를 marked text 로 붙잡는다 → 터미널(Claude Code)에선 스페이스를 쳐야 들어가고 Enter 면 빠진다.
+폰 **물리 키보드**의 글자는 `HangulComposer` 가 조합해 완성 글자를 유니코드로 바로 넣고, 바뀌면 ⌫ 후 다시 넣는다.
+⌫ 는 조합 중이면 한 조각씩. 다른 키·클릭·화면 키보드 텍스트가 오면 조합 종료. 영문·일본어 입력 소스면 맥 입력기에 맡긴다.
+실측: 홈맥 터미널 `cat > 파일` 에 «안녕하세요⏎한글⏎» 을 스페이스 없이 → 마지막 글자까지 저장.
+
+🚨 **메인 런루프를 돌려야 한다(`CFRunLoopRun()`, `dispatchMain()` 아님).** TIS 는 «지금 입력 소스» 를 프로세스 안에 캐시하고
+분산 알림으로 갱신하는데, 런루프가 없으면 알림이 안 와서 **기동 때 값(ABC)에 얼어붙는다** — 한국어로 바꿔도 `TISCopyCurrentKeyboardInputSource` 가
+계속 ABC 를 돌려줘 조합이 영영 안 켜졌다. 로그 `🇰🇷 한글 조합 켜짐/꺼짐` 으로 확인.
+
+⚠️ 시험 클라이언트로 deckd 에 붙기 전에 **폰이 그 맥에 붙어 있지 않은지** 로그로 먼저 볼 것 — deckd 는 접속자가 하나라 폰 화면을 끊는다.
 
 ## 기본은 «맥 본 화면 그대로»다
 
@@ -349,7 +388,7 @@ posting 한 키 이벤트의 모디파이어 플래그는 **이벤트 소스 상
 
 ```
 ^Fn→ 한 번 보낸 뒤 → CGEventSourceFlagsState = 0x20840000 [Ctrl, Fn]  (고착)
-그 상태에서 만든 마우스 이벤트 → 같은 플래그를 물려받음
+그 상태에서 만든 마우스 이벤트 → 같은 플래그가 함께 실림
 → Control + 좌클릭 = macOS 에서 **우클릭**
 ```
 
@@ -358,7 +397,7 @@ posting 한 키 이벤트의 모디파이어 플래그는 **이벤트 소스 상
 스티키 `^`·`⌥`·`⌘` 키를 한 번이라도 쓰면 같은 일이 생긴다.
 
 **두 겹으로 막는다**
-1. **마우스·스크롤·유니코드 이벤트에 `e.flags = []` 를 못 박는다** — 소스가 오염돼도 안 물려받는다
+1. **마우스·스크롤·유니코드 이벤트에 `e.flags = []` 를 못 박는다** — 소스가 오염돼도 이벤트에 실리지 않는다
    (Shift 가 묻으면 세로 스크롤이 가로로 바뀌는 문제도 같이 막힌다)
 2. **모디파이어가 붙은 keyUp 뒤에 소스 상태를 지운다** — Control 키(0x3B)를 `flags=0` 으로
    «떼는» 이벤트 하나면 상태 전체가 지워진다(실측)
@@ -369,3 +408,128 @@ posting 한 키 이벤트의 모디파이어 플래그는 **이벤트 소스 상
 
 `Sources/deckd/Protocol.swift` 가 정본. 폰 쪽 `foldlab/.../net/Protocol.kt` 와 **바이트 단위로 같아야 한다.**
 한쪽만 고치면 «조용히» 어긋난다 — 고칠 때는 반드시 둘 다.
+
+## 오디오: 맥 소리를 클라이언트로 보낸다 (2026-11-08)
+
+클라이언트(폴드8·iPad·DeckView — DeckView 는 맥용 클라이언트로 이 레포에 없다)에서 소리를 어디서 낼지 고른다. 기본은 지금과 같은 «맥에서»다.
+
+| 모드 (와이어 값) | 서버가 하는 일 |
+|---|---|
+| `0` 맥에서 (기본) | 소리를 캡처·전송하지 않는다. 지금까지와 같다 |
+| `1` 이 기기로 | 소리를 보내고 **맥 기본 출력 장치를 음소거**한다. 끝나면 원래대로 |
+| `2` 둘 다 | 소리를 보내고 맥 출력은 건드리지 않는다 |
+
+- 캡처: 화면 캡처와 **같은 SCStream** 에 `capturesAudio`(48kHz·2ch·`excludesCurrentProcessAudio`)를 켠다.
+  모드 0 이면 꺼 둔다. 켜고 끄기는 `updateConfiguration` 으로 그 자리에서 한다(재접속·키프레임 없음, 홈맥 실측).
+- 코덱: **Opus 20ms 프레임 · 스테레오 · 목표 96kbps**(`--audio-kbps`). macOS 내장 `AudioConverter`(`kAudioFormatOpus`)로 인코딩한다 — 외부 라이브러리 없음.
+  실측 평균 56~80kbps(VBR, 무음이면 ~14kbps), 패킷당 150~250바이트.
+- 전송: 영상과 같은 UDP 세션. **재전송 없음**(NACK 대상 아님). 빠진 프레임은 클라가 PLC/무음으로 메운다.
+- 권한: 화면 기록 권한(`kTCCServiceScreenCapture` — 설정 화면 이름이 «화면 기록 및 시스템 오디오 녹음»)만으로 된다.
+  별도 «시스템 오디오 녹음» 행이 없는 cmux 에서 소리를 받았다(홈맥 실측). 상주본도 같은 행을 쓰므로 **재승인이 필요 없다**.
+- `--no-audio` 로 끌 수 있다(WELCOME 의 audioCaps = 0).
+
+### 바이트 명세 (Protocol.kt · iOS Protocol.swift · DeckView 가 따른다)
+
+16바이트 헤더는 그대로다. 정수는 전부 빅엔디안.
+
+| 타입 | 방향 | 본문 |
+|---|---|---|
+| `WELCOME` 0x02 | 서버→클라 | 기존 11바이트 `u32 sessionId · u16 w · u16 h · u8 videoCodec · u16 fps` **뒤에** `u8 audioCaps · u8 audioCodec(1=Opus) · u8 channels(2) · u32 sampleRate(48000) · u8 frameMs(20)` = **19바이트**. audioCaps bit0 소리 송출 가능 · bit1 맥 음소거 가능(기본 출력 장치에 음소거나 음량 조절이 있다) |
+| `AUDIO_MODE` 0x70 | 클라→서버 | `u8 mode` (0·1·2) |
+| `AUDIO` 0x71 | 서버→클라 | `u32 sessionId · u32 seq · u32 timestamp · u8 codec(1) · u8 count` + count × `{u16 len · len 바이트 Opus 패킷}` |
+| `AUDIO_STATE` 0x72 | 서버→클라 | `u8 mode(적용된 값) · u8 flags · u16 kbps`. flags bit0 소리 전송 중 · bit1 맥이 조용함(deckd 가 음소거했거나 원래 음소거) · bit2 음소거 요청을 못 들어줌(장치에 음소거·음량 조절이 없다) · bit3 이 서버는 소리를 못 보냄(Opus 인코더 실패·캡처 전환 실패·`--no-audio`) |
+
+AUDIO 필드
+- `sessionId` = WELCOME 의 값. 다르면 버린다.
+- `seq` 패킷마다 +1(32비트, 랩). 빈 번호 = 유실. 거꾸로 온 것(`Int32(seq − last) ≤ 0`)은 버린다.
+- `timestamp` 첫 프레임 0 부터의 **샘플 수**(48kHz, 프레임마다 +960, 랩). 소리를 다시 켜면 0 부터 다시 센다(seq 는 이어진다).
+- `count` 는 지금 늘 1. 2 이상이면 `[0]` 이 seq 의 프레임, `[i]` 가 seq−i 의 프레임(중복 보내기용 자리) — 이미 받은 것은 무시한다.
+- Opus 패킷은 RFC 6716 날 패킷이다(Ogg 컨테이너·길이 접두 없음). 첫 바이트 TOC 는 대개 `0xfc`(CELT FB 20ms 스테레오).
+
+골든 — `deckd --print-audio-golden` 이 `이름=hex`(본문) 를 찍는다. `run.sh golden` 이 Protocol.kt(와 `DECKVIEW_MAIN` 을 주면 DeckView main.swift)의
+`AUDIO_GOLDEN_<이름> = "<hex>"` 상수와 대조한다(상수가 없으면 ⚠️, 다르면 ❌). iOS 는 Protocol.swift 사본 `cmp` 로 같은 효과를 낸다
+(`AudioCaps` · `AudioPacket` · `AudioState` 인코더·디코더가 Protocol.swift 안에 있다).
+
+```
+WELCOME=a1b2c3d407d8051801003c0301020000bb8014
+AUDIO_MODE=01
+AUDIO_STATE=01030060
+AUDIO=a1b2c3d4ffffffff00012c0001020003fcfffe0002fc01     (count=2 — 길이가 다른 프레임 둘로 경계를 잰다)
+```
+
+### 클라이언트가 지킬 것
+
+1. **WELCOME 이 19바이트 미만이면 오디오를 모르는 deckd 다** → 소리 옵션을 «맥에서»로 고정(칩은 회색). audioCaps bit0 이 0 이어도 같다.
+   bit1 이 0 이면 «이 기기로»는 맥을 음소거하지 못한다고 미리 알린다.
+2. **WELCOME 을 받을 때마다**(sessionId 가 같아도) 원하는 모드가 0 이 아니면 `AUDIO_MODE` 를 보낸다. 서버는 HELLO 를 받으면 소리 모드를
+   **3초만** 유지하고 그 사이 확인이 없으면 0 으로 되돌린다(맥 음소거 해제). 그 3초 동안은 AUDIO 를 보내지 않는다.
+   → 같은 기기의 재접속(접기/펴기)은 맥 소리가 깜빡이지 않고, 오디오를 모르는 다른 기기가 세션을 가져가면 원래대로 돌아간다.
+3. `AUDIO_STATE.mode` 가 원하는 값과 다르면 `AUDIO_MODE` 를 다시 보낸다(UDP 유실 대비, 서버는 5초마다 보낸다).
+   UI 의 현재 표시는 **AUDIO_STATE 기준**으로 한다(서버가 못 들어준 경우가 있다 — bit2·bit3).
+4. 마지막 선택은 **서버(연결한 맥)별로** 기억한다. 오디오 모르는 서버에 붙으면 보내지 않는다(보내도 옛 deckd 는 모르는 타입이라 버린다).
+5. 지터 버퍼는 **적응형**으로: 시작 60ms, 늦은 프레임이 나오면 최대 ~200ms 까지 늘리고, 차 있으면 천천히 줄인다(프레임을 하나씩 버린다).
+   서버·클라 클럭 차가 있으므로 고정 지연만으로는 몇 분 뒤 넘치거나 마른다. 빠진 seq 는 PLC(디코더에 «패킷 없음») 또는 20ms 무음.
+   실측 근거는 아래 표 — 같은 맥 안에서는 60ms 면 0% 늦음, 노트북↔홈맥 경로는 도착 간격 p99 120ms 대의 몰림이 있다.
+6. 디코딩
+   - **Android**: `MediaCodec` `audio/opus`(API 21+, 소프트웨어 `c2.android.opus.decoder`). `csd-0` = OpusHead 19바이트
+     (`"OpusHead" · 1 · 2ch · pre-skip u16 LE 0 · 48000 u32 LE · gain 0 · mapping 0`), `csd-1`·`csd-2` = 0 인 u64 LE 8바이트.
+     입력 버퍼 하나에 Opus 패킷 하나, PTS = timestamp/48000.
+   - **iOS·macOS(DeckView)**: `AudioConverter` 로 `kAudioFormatOpus`(48k·2ch·mFramesPerPacket 960) → Float32 PCM. 패킷마다
+     `AudioStreamPacketDescription` 을 함께 넘긴다. macOS 에서 인코드→디코드 왕복을 실측했다(사인 RMS 0.353/0.354).
+     iOS 는 같은 AudioToolbox 코덱이지만 **실기기 확인은 아직** — 안 되면 대안은 AAC-ELD(`kAudioFormatMPEG4AAC_ELD`, 모든 애플 기기 하드웨어
+     지원·Android `audio/mp4a-latm` 지원)로, 서버 `audioCodec` 값을 2 로 늘려 협상한다.
+   - 재생은 48kHz 스테레오 저지연 출력(Android `AudioTrack` PERFORMANCE_MODE_LOW_LATENCY · iOS `AVAudioEngine`/`AVAudioSourceNode`).
+7. 입력과 마찬가지로 `AUDIO_MODE` 도 **세션 주인만** 보낼 수 있다(주인이 아니면 서버가 버린다).
+
+### 🚨 모드 1 의 맥 음소거: 실측과 안전장치
+
+**ScreenCaptureKit 오디오는 출력 음량·음소거와 무관하게 원 신호를 그대로 담는다.** 홈맥에서 −23.0 dBFS 시험음(afplay)을 틀고 잰 값:
+
+| 맥 출력 상태 | SCK 로 받은 RMS |
+|---|---|
+| 음소거 · 음량 0 | −23.0 dBFS |
+| 음소거 해제 · 음량 0(맥이 자동 음소거) | −23.0 dBFS |
+| 음량 6% | −23.0 dBFS |
+| 기본 출력 = BlackHole 2ch | −23.0 dBFS |
+
+그래서 출력 장치를 BlackHole 로 바꾸는 방식(장치가 없는 맥이 있고, 사용자의 장치 선택을 건드린다) 대신 **기본 출력 장치 음소거**를 택했다.
+CoreAudio `kAudioDevicePropertyMute` 를 쓰고, 그 속성이 없는 장치는 `VirtualMainVolume` 을 0 으로, 그것도 없으면 아무것도 하지 않고 bit2 로 알린다.
+
+`MacOutputMuter`(Audio.swift)의 규칙
+1. 바꾸기 **전에** 원래 값을 `~/.config/deckd/audio-restore-<port>.json`(0600)에 쓴다. 포트별 파일이라 시험 인스턴스가 상주본의 기록을 건드리지 않는다.
+2. 되돌리는 때: 모드 0·2 로 바뀔 때 · BYE · 10초 무응답 · 새 HELLO 뒤 3초 확인 없음 · SIGINT/SIGTERM · atexit ·
+   **다음 기동 때 복원 파일**(SIGKILL·크래시). launchd 가 10초 뒤 다시 띄우므로 크래시해도 10초 안에 풀린다.
+3. 되돌릴 때 **아직 deckd 가 둔 값일 때만** 되돌린다 — 그 사이 사용자가 직접 음소거를 풀었거나 음량을 바꿨으면 그대로 둔다.
+4. 이미 음소거된 장치는 건드리지 않는다(되돌릴 것도 없다).
+5. 모드 1 인 동안 기본 출력 장치가 바뀌면(이어폰 연결 등) 새 장치도 같은 규칙으로 음소거한다.
+
+### 홈맥 실측 (2026-11-08, 임시 인스턴스 :8795 · 노트북 시험 수신기)
+
+| 시험 | 결과 |
+|---|---|
+| 모드 0 | AUDIO 0패킷 · AUDIO_STATE mode=0 flags=0 |
+| 모드 1 | 50패킷/s · 68kbps · 디코드 −23.1 dBFS(원음 −23.0) · 맥 mute 0→1 · flags=0x3 |
+| 모드 2 | 50패킷/s · 69kbps · −23.1 dBFS · 맥 mute 그대로 · flags=0x1 |
+| 1→2→1→BYE | mute 1→0→1→0, 끝난 뒤 음량 6%·mute 0 원래대로 · 복원 파일 지워짐 |
+| 모드 1 중 SIGTERM | 즉시 mute 0 · 복원 파일 지워짐 |
+| 모드 1 중 SIGKILL | mute 1 남음 · 복원 파일 남음 → 재기동 때 «복원 파일» 로그와 함께 mute 0 |
+| 모드 1 중 옛 클라(AUDIO_MODE 안 보냄)가 HELLO | 3~4초 뒤 mute 0 · 모드 0 |
+| 도착 간격(같은 맥 안) | p50 21 · p99 41 · 최대 43ms → 지터 버퍼 60ms 면 늦은 프레임 0% |
+| 도착 간격(노트북↔홈맥) | p50 19 · p99 120~124 · 최대 224ms · seq 빈 번호 0~5/700 → 고정 80ms 로는 부족, 적응형 필요 |
+
+### 배포 (4대): 상주본 교체 절차
+
+자체 서명 신원이 심긴 맥이면 **TCC 재승인 없이** 평소대로 된다(소리도 같은 «화면 기록» 행).
+
+```bash
+./run.sh build && ./run.sh golden      # 오디오 골든은 클라가 상수를 넣기 전까지 ⚠️ 로 나온다(실패 아님)
+./run.sh install                       # ~/.local/bin/deckd 교체 + launchd 재시작 — 붙어 있던 클라는 끊긴다
+./run.sh tcc                           # ✅ ✅ 인지 확인
+cmp ~/.local/bin/deckd .build/release/deckd
+```
+
+- 🚨 **돌고 있는 상주본 위에 `cp` 로 덮어쓰지 말 것** — 같은 inode 를 고쳐 써서 실행 중인 프로세스가 코드 서명 오류로 죽을 수 있다.
+  `install` 은 `cp -f` 뒤 곧바로 kickstart 하므로 괜찮다.
+- 시험은 상주본을 건드리지 않고 다른 포트로 한다. 이때 **ssh 에서 바로 띄우면 화면 기록 권한이 없다**(권한 주체가 sshd 쪽이 된다).
+  권한이 있는 터미널 앱 안에서 띄운다: `<빌드 복사본> --port 8795 …`.
+- 지금 클라를 쓰는 중인 맥은 `install` 이 세션을 끊는다 — 쓰지 않을 때 한다.

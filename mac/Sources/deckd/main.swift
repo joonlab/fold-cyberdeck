@@ -41,6 +41,12 @@ struct Options {
     var autoResize = false
     var deckPoints = 840
     var verbose = false
+    /// 소리 송출을 아예 끈다(WELCOME 의 audioCaps = 0). 클라가 모드 1·2 를 골라도 0 으로 남는다.
+    var noAudio = false
+    /// Opus 목표 비트레이트(kbps). 스테레오 64~96 이 음악까지 무난하다.
+    var audioKbps = 96
+    /// 오디오 골든(`이름=hex` 줄)을 찍고 끝낸다 — `run.sh golden` 이 폰 쪽과 대조.
+    var printAudioGolden = false
 }
 
 func parseArgs() -> Options {
@@ -64,6 +70,9 @@ func parseArgs() -> Options {
         case "--no-cursor": o.showsCursor = false
         case "--autoresize": o.autoResize = true
         case "--deck-points": o.deckPoints = Int(it.next() ?? "") ?? o.deckPoints
+        case "--no-audio": o.noAudio = true
+        case "--audio-kbps": o.audioKbps = max(16, min(256, Int(it.next() ?? "") ?? o.audioKbps))
+        case "--print-audio-golden": o.printAudioGolden = true
         case "-v", "--verbose": o.verbose = true
         case "-h", "--help":
             print("""
@@ -92,6 +101,9 @@ func parseArgs() -> Options {
               --print-protocol-golden  DISPLAYS 패킷 골든 바이트열(hex)을 출력하고 종료
               --decode-input <hex>     INPUT 배치 본문(hex)을 풀어 한 줄로 출력하고 종료
               --dry-input        입력을 주입하지 않고 절대좌표 환산만 로그로 남긴다(검증용)
+              --no-audio         소리 송출을 끈다(클라의 «이 기기로/둘 다» 요청을 받지 않는다)
+              --audio-kbps <n>   Opus 목표 비트레이트 (기본 96)
+              --print-audio-golden  오디오 패킷 골든(이름=hex)을 출력하고 종료
               -v, --verbose      프레임 단위 로그
             """)
             exit(0)
@@ -188,6 +200,22 @@ final class DeckServer {
             Double(12 * Proto.maxDatagram * 8) / Double(max(1, burst)) * 1_000_000)))
     }
 
+    // MARK: 오디오 상태 (README «오디오»)
+    /// 지금 적용된 소리 모드. 세션(스트리밍)이 끝나면 늘 .mac 으로 돌아간다.
+    private var audioMode: AudioMode = .mac
+    /// HELLO 를 새로 받은 뒤 이 시각까지 AUDIO_MODE 로 다시 확인받지 못하면 .mac 으로 돌린다.
+    /// 같은 기기가 재접속하면(접기/펴기) 곧바로 AUDIO_MODE 를 다시 보내므로 맥 소리가 깜빡이지 않고,
+    /// 오디오를 모르는 다른 기기가 세션을 가져가면 3초 안에 원래대로 돌아간다.
+    private var audioLeaseUntil: Date?
+    private var audioSeq: UInt32 = 0
+    private var audioFailed = false
+    private let opus: OpusEncoder?
+    private let opusLock = NSLock()
+    let muter: MacOutputMuter
+    private var audioPackets = 0
+    private var audioBytes = 0
+    private var syntheticAudioTimer: DispatchSourceTimer?
+
     // 텔레메트리
     private var sentBytes = 0
     /// NACK 으로 다시 보낸 조각 수(텔레메트리·진단용)
@@ -201,10 +229,16 @@ final class DeckServer {
         self.tag = Packet.tokenTag(token)
         self.udp = try UDPServer(bindHost: opts.bind, port: opts.port)
         self.encoder = H264Encoder(bitrate: opts.bitrate)
+        self.opus = opts.noAudio ? nil : OpusEncoder(kbps: opts.audioKbps)
+        self.muter = MacOutputMuter(port: opts.port)
+        muter.log = { log($0) }
+        // 🚨 지난번 프로세스가 맥을 음소거해 둔 채 죽었으면(크래시·SIGKILL) 여기서 되돌린다.
+        muter.recoverFromFile()
+        if !opts.noAudio && opus == nil { log("⚠️ Opus 인코더를 만들지 못했다 — 소리 송출 불가") }
     }
 
     func run() {
-        udp.onPacket = { [weak self] type, data, off in self?.handle(type, data, off) }
+        udp.onPacket = { [weak self] type, data, off, from in self?.route(type, data, off, from) }
         udp.start(expectedTag: tag)
 
         encoder.onEncoded = { [weak self] annexB, isKey, ms in
@@ -218,6 +252,11 @@ final class DeckServer {
         capture.onStopped = { reason in
             log("⚠️ 캡처가 멈췄다: \(reason)")
         }
+        capture.onAudio = { [weak self] sb in
+            guard let self, self.audioMode != .mac else { return }
+            self.opusLock.lock(); self.opus?.append(sb); self.opusLock.unlock()
+        }
+        opus?.onPacket = { [weak self] pkt, ts in self?.sendAudio(pkt, timestamp: ts) }
 
         startStatsTimer()
         log("🎛  deckd 대기 중 — \(opts.bind):\(opts.port) (UDP)")
@@ -256,6 +295,15 @@ final class DeckServer {
             } else if self.statsTicks % 5 == 0 {
                 self.sendDisplays()
             }
+            if self.statsTicks % 5 == 0 { self.sendAudioState() }
+            if let until = self.audioLeaseUntil, Date() > until {
+                self.audioLeaseUntil = nil
+                Task { await self.setAudioMode(.mac, why: "새 HELLO 뒤 3초간 AUDIO_MODE 확인 없음") }
+            }
+            if self.opts.verbose, self.audioMode != .mac {
+                log("🔊 소리 \(self.audioPackets)패킷/s \(String(format: "%.0f", Double(self.audioBytes * 8) / 1000))kbps 모드 \(self.audioMode.rawValue)")
+            }
+            self.audioPackets = 0; self.audioBytes = 0
             if self.opts.verbose {
                 log("↑ \(String(format: "%.2f", Double(bps)/1_000_000))Mbps \(fps)fps enc \(String(format: "%.1f", self.lastEncodeMs))ms \(Int(self.streamSize.width))x\(Int(self.streamSize.height))")
             }
@@ -266,12 +314,30 @@ final class DeckServer {
 
     // MARK: 수신 라우팅
 
+    /// 세션 주인(마지막 HELLO 를 보낸 쪽)만 조작·영상 요청을 할 수 있다.
+    /// 다른 쪽은 PING 에 답(PONG)만 받는다 — 그래야 «서버는 살아 있는데 영상이 안 온다 = 다른 기기가 보는 중»을 안다.
+    private func route(_ type: PacketType, _ data: Data, _ off: Int, _ from: sockaddr_in) {
+        if type == .hello {
+            udp.adopt(from)
+        } else if !udp.touchIfPeer(from) {
+            if type == .ping, let t = ByteReader(data, offset: off).u64Peek() {
+                // 9번째 바이트 = 지금 다른 주인이 보고 있나(1) / 아무도 없나(0). 폰은 앞 8바이트만 읽는다.
+                var w = ByteWriter(); w.u64(t); w.u8(udp.hasPeer && streaming ? 1 : 0)
+                udp.send(Packet.frame(.pong, tokenTag: tag, body: w.data), to: from)
+            }
+            return
+        }
+        handle(type, data, off)
+    }
+
     private func handle(_ type: PacketType, _ data: Data, _ off: Int) {
         lastHeard = Date()
         switch type {
         case .hello:
             var r = ByteReader(data, offset: off)
             guard let vw = r.u16(), let vh = r.u16() else { return }
+            // 소리 모드는 «다시 확인받을 때까지» 3초만 유지한다(audioLeaseUntil 주석).
+            if audioMode != .mac { audioLeaseUntil = Date().addingTimeInterval(3) }
             _ = r.u16() // dpi (현재 미사용)
             let vp = CGSize(width: Int(vw), height: Int(vh))
             // HELLO 는 재전송된다(클라의 keepAlive 가 WELCOME 을 못 받으면 계속 보낸다).
@@ -284,6 +350,7 @@ final class DeckServer {
             }
             clientViewport = vp
             injector?.releaseOwnButton()   // 우리가 누른 채 남은 버튼만 놓는다
+            injector?.releaseHeldModifiers()
             log("👋 접속: \(udp.peerDescription) 뷰포트 \(vw)x\(vh)")
             if opts.syntheticKB > 0 { startSynthetic(); return }
             Task { await self.startStreaming() }
@@ -319,6 +386,15 @@ final class DeckServer {
             guard Date().timeIntervalSince(lastViewApply) > 0.12 else { return }
             lastViewApply = Date()
             Task { await self.applyCrop() }
+
+        case .audioMode:
+            var r = ByteReader(data, offset: off)
+            guard let raw = r.u8() else { return }
+            audioLeaseUntil = nil
+            guard let m = AudioMode(rawValue: raw) else {
+                log("⚠️ 모르는 소리 모드 \(raw) — 무시하고 지금 상태를 다시 보낸다"); sendAudioState(); return
+            }
+            Task { await self.setAudioMode(m, why: "클라 요청") }
 
         case .selectDisplay:
             var r = ByteReader(data, offset: off)
@@ -403,7 +479,7 @@ final class DeckServer {
             case .mouseDown(let b, let f): inj.mouseDown(b, flags: f)
             case .mouseUp(let b, _):       inj.mouseUp(b)   // 떼기는 누를 때의 모디파이어를 쓴다
             case .scroll(let y, let x):    inj.scroll(dy: y, dx: x)
-            case .text(let t):             inj.text(t)
+            case .text(let t):             inj.endComposing(); inj.text(t)
             }
         }
         let trace = events.filter { if case .moveRel = $0 { return false }; if case .keyUp = $0 { return false }; return true }.map(\.label)
@@ -487,7 +563,10 @@ final class DeckServer {
         let wasCapturing = streaming || syntheticTimer != nil
         streaming = false
         sessionId = 0
+        // 🚨 소리 모드는 세션과 함께 끝난다 — 맥 음소거를 여기서 반드시 되돌린다(BYE·10초 무응답 둘 다 이 길).
+        await setAudioMode(.mac, why: reason, force: true)
         injector?.releaseOwnButton()
+        injector?.releaseHeldModifiers()
         injector = nil
         syntheticTimer?.cancel()
         syntheticTimer = nil
@@ -634,8 +713,95 @@ final class DeckServer {
         w.u16(UInt16(Int(streamSize.height)))
         w.u8(1)                       // codec: h264
         w.u16(UInt16(opts.fps))
+        // ↓ 오디오 꼬리 8바이트(2026-11-08). 옛 클라는 앞 11바이트만 읽는다(Kotlin·iOS·DeckView 코드로 확인).
+        audioCaps().encode(into: &w)
         udp.send(Packet.frame(.welcome, tokenTag: tag, body: w.data))
     }
+
+    // MARK: 오디오
+
+    private func audioCaps() -> AudioCaps {
+        var f: UInt8 = 0
+        if opus != nil && !audioFailed { f |= AudioCaps.canStream }
+        if MacOutputMuter.canMuteDefault() { f |= AudioCaps.canMuteMac }
+        return AudioCaps(flags: f, sampleRate: UInt32(OpusEncoder.sampleRate), frameMs: 20)
+    }
+
+    private func sendAudioState() {
+        guard udp.hasPeer, streaming else { return }
+        var f: UInt8 = 0
+        if audioMode != .mac { f |= AudioState.streaming }
+        if muter.isMuted { f |= AudioState.macMuted }
+        if audioMode == .device, muter.didFail { f |= AudioState.muteFailed }
+        if opus == nil || audioFailed { f |= AudioState.unavailable }
+        let st = AudioState(mode: audioMode.rawValue, flags: f, kbps: UInt16(opts.audioKbps))
+        udp.send(Packet.frame(.audioState, tokenTag: tag, body: st.encode()))
+    }
+
+    /// 소리 모드를 바꾼다. 모든 전환(클라 요청·세션 종료·리스 만료)이 이 한 곳을 지난다.
+    private func setAudioMode(_ want: AudioMode, why: String, force: Bool = false) async {
+        var m = want
+        if m != .mac && (opus == nil || !streaming) { m = .mac }
+        if m == audioMode && !force { sendAudioState(); return }
+        let old = audioMode
+        let on = m != .mac
+        if on && old == .mac {
+            opusLock.withLock { opus?.reset() }
+        }
+        audioMode = m
+        if syntheticTimer != nil {
+            on ? startSyntheticAudio() : stopSyntheticAudio()
+        } else {
+            do { try await capture.setAudio(on); audioFailed = false }
+            catch {
+                log("❌ 소리 캡처 전환 실패: \(error)")
+                audioFailed = true
+                audioMode = .mac
+                try? await capture.setAudio(false)
+            }
+        }
+        // await 사이에 세션이 끝났을 수 있다(BYE·무응답) — 그러면 무조건 .mac 이다.
+        if !streaming { audioMode = .mac }
+        // 맥 음소거는 «모드 1 이 실제로 적용됐을 때만». 그 밖의 모든 경우는 되돌린다.
+        if audioMode == .device { muter.engage() } else { muter.restore(why) }
+        if old != audioMode || force && old != .mac {
+            log("🔊 소리 모드 \(old.rawValue) → \(audioMode.rawValue) (\(why))")
+        }
+        sendAudioState()
+    }
+
+    private func sendAudio(_ opusPacket: Data, timestamp: UInt32) {
+        guard streaming, audioMode != .mac, udp.hasPeer else { return }
+        // 새 HELLO 뒤 «다시 확인받기 전»에는 보내지 않는다 — 세션을 가져간 쪽이 오디오를 모르는 옛 클라일 수 있다.
+        // (캡처·맥 음소거는 그대로 둬서, 같은 기기의 재접속이면 확인 즉시 소리가 이어진다)
+        guard audioLeaseUntil == nil else { return }
+        audioSeq &+= 1
+        let p = AudioPacket(sessionId: sessionId, seq: audioSeq, timestamp: timestamp, frames: [opusPacket])
+        let pkt = Packet.frame(.audio, tokenTag: tag, body: p.encode())
+        udp.send(pkt)
+        audioPackets += 1; audioBytes += pkt.count
+    }
+
+    /// 합성 모드(`--synthetic`) 전용: 440Hz −20dBFS 사인을 20ms 마다 넣는다 — TCC 권한 없이 오디오 경로를 시험한다.
+    private func startSyntheticAudio() {
+        guard syntheticAudioTimer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "deck.synthetic.audio"))
+        t.schedule(deadline: .now() + 0.02, repeating: 0.02)
+        var phase = 0.0
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            var s = [Float](repeating: 0, count: OpusEncoder.frameSamples * 2)
+            for i in 0..<OpusEncoder.frameSamples {
+                let v = Float(0.1 * sin(phase)); phase += 2 * .pi * 440 / OpusEncoder.sampleRate
+                s[i * 2] = v; s[i * 2 + 1] = v
+            }
+            if phase > 2 * .pi * 1000 { phase = phase.truncatingRemainder(dividingBy: 2 * .pi) }
+            self.opusLock.lock(); self.opus?.appendInterleaved(s); self.opusLock.unlock()
+        }
+        t.resume()
+        syntheticAudioTimer = t
+    }
+    private func stopSyntheticAudio() { syntheticAudioTimer?.cancel(); syntheticAudioTimer = nil }
 
     // MARK: 합성 송출(시험용)
 
@@ -740,6 +906,10 @@ if opts.printGolden {
     print(DisplayList.goldenHex)
     exit(0)
 }
+if opts.printAudioGolden {
+    AudioGolden.lines.forEach { print($0) }
+    exit(0)
+}
 if let hex = opts.decodeInputHex {
     let bytes = stride(from: 0, to: hex.count - 1, by: 2).compactMap {
         UInt8(hex[hex.index(hex.startIndex, offsetBy: $0)...].prefix(2), radix: 16)
@@ -787,23 +957,30 @@ func installCleanup() {
         signal(sig, SIG_IGN)
         let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
         src.setEventHandler {
-            log("🧹 종료 — 바꿨던 디스플레이 모드를 되돌린다")
+            log("🧹 종료 — 바꿨던 디스플레이 모드·맥 음소거를 되돌린다")
             ScreenCapture.restoreOriginalModes()
+            exitHooks.forEach { $0() }
             exit(0)
         }
         src.resume()
         signalSources.append(src)
     }
-    atexit { ScreenCapture.restoreOriginalModes() }
+    atexit { ScreenCapture.restoreOriginalModes(); exitHooks.forEach { $0() } }
 }
 var signalSources: [DispatchSourceSignal] = []
+/// 종료 때 되돌릴 것들(맥 음소거 등). 크래시(SIGKILL·세그폴트)는 여기 안 온다 → 복원 파일이 다음 기동에서 맡는다.
+nonisolated(unsafe) var exitHooks: [() -> Void] = []
 
 do {
     let server = try DeckServer(opts: opts, token: token)
+    exitHooks.append { [weak server] in server?.muter.restore("프로세스 종료") }
     installCleanup()
     server.run()
     log("🔑 토큰 태그 \(Packet.tokenTag(token).map { String(format: "%02x", $0) }.joined())")
-    dispatchMain()
+    // 🚨 dispatchMain() 이 아니라 메인 «런루프»를 돌린다. 런루프가 없으면 분산 알림이 배달되지 않아
+    //    TIS 의 «지금 입력 소스» 캐시가 기동 때 값에 얼어붙는다 — 한국어로 바꿔도 계속 ABC 로 읽혔다
+    //    (2026-10-12, 한글 조합이 영영 안 켜진 원인). 메인 큐 작업은 런루프에서도 그대로 돈다.
+    CFRunLoopRun()
 } catch {
     log("❌ 기동 실패: \(error)")
     exit(1)
