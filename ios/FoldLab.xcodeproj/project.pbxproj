@@ -50,6 +50,7 @@
 		76AD7A98F476B12E9540AF68 /* Protocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Protocol.swift; sourceTree = "<group>"; };
 		787138F8EBF69FFA00C50AFF /* Hangul.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Hangul.swift; sourceTree = "<group>"; };
 		787EDFE4AEAF3CA20E61DF32 /* KeyboardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardView.swift; sourceTree = "<group>"; };
+		878466C1709BE918F01852B8 /* Config.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config.xcconfig; sourceTree = "<group>"; };
 		8A6DA1A89F49E6F1C442310E /* TelemetryBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TelemetryBar.swift; sourceTree = "<group>"; };
 		8FF0C7331E5D466089FC7F49 /* Gestures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Gestures.swift; sourceTree = "<group>"; };
 		93ABFBBFE02553A3F18F11F5 /* FoldLab.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = FoldLab.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -75,6 +76,7 @@
 			children = (
 				934271622FC8F4E10E209915 /* FoldLab */,
 				8C5E5EB4DFAF2AF6AA2EF41E /* FoldLabTests */,
+				6F686993E782D841D7B14B83 /* ios */,
 				6228A7E0104ED9A4C7439C15 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -113,6 +115,15 @@
 				ADDD51045942E5E3224EE979 /* FoldLabTests.xctest */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		6F686993E782D841D7B14B83 /* ios */ = {
+			isa = PBXGroup;
+			children = (
+				878466C1709BE918F01852B8 /* Config.xcconfig */,
+			);
+			name = ios;
+			path = .;
 			sourceTree = "<group>";
 		};
 		8C5E5EB4DFAF2AF6AA2EF41E /* FoldLabTests */ = {
@@ -312,6 +323,7 @@
 		};
 		0D1B12812AAB13385DE3D7AA /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 878466C1709BE918F01852B8 /* Config.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -347,8 +359,6 @@
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
-				DECK_SERVERS = "";
-				DEVELOPMENT_TEAM = "";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
@@ -422,6 +432,7 @@
 		};
 		F2E4C70DD9C263283591BF97 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 878466C1709BE918F01852B8 /* Config.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -457,8 +468,6 @@
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 1;
 				DEBUG_INFORMATION_FORMAT = dwarf;
-				DECK_SERVERS = "";
-				DEVELOPMENT_TEAM = "";
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
