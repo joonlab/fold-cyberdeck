@@ -167,8 +167,12 @@ final class MacOutputMuter {
     private var alreadySilent = false
     private var listening = false
     var log: ((String) -> Void)?
+    /// 시험 모드(`DECKD_TEST_MODE=1`)용 가짜 음소거. 상태 플래그와 로그만 바꾸고
+    /// CoreAudio 장치·복원 파일은 건드리지 않는다.
+    let dryRun: Bool
 
-    init(port: UInt16) {
+    init(port: UInt16, dryRun: Bool = false) {
+        self.dryRun = dryRun
         file = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/deckd/audio-restore-\(port).json")
     }
@@ -183,6 +187,11 @@ final class MacOutputMuter {
     }
 
     func engage() {
+        if dryRun {
+            q.sync { engaged = true; alreadySilent = true; failed = false }
+            log?("🧪 맥 음소거(가짜) — 장치는 건드리지 않는다")
+            return
+        }
         q.sync {
             engaged = true
             muteCurrentDefault()
@@ -191,11 +200,19 @@ final class MacOutputMuter {
     }
 
     func restore(_ why: String) {
+        if dryRun {
+            let was = q.sync { () -> Bool in
+                let w = engaged; engaged = false; alreadySilent = false; failed = false; return w
+            }
+            if was { log?("🧪 맥 음소거 되돌림(가짜) — \(why)") }
+            return
+        }
         q.sync { restoreLocked(why) }
     }
 
     /// 크래시·강제종료(SIGKILL) 뒤 다음 기동에서 부른다.
     func recoverFromFile() {
+        if dryRun { return }
         q.sync {
             guard let d = try? Data(contentsOf: file), let t = try? JSONDecoder().decode([Touched].self, from: d), !t.isEmpty else { return }
             touched = t

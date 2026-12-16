@@ -254,6 +254,9 @@ PL
     done
     exit 0 ;;
 
+  e2e)  # 시험 모드(DECKD_TEST_MODE=1)로 127.0.0.1 에 띄우고 가짜 클라이언트로 끝단 시험. 화면·소리·입력은 안 건드린다.
+    exec "$D/scripts/e2e.sh" ;;
+
   logs)
     tail -n "${2:-40}" "$LOG" 2>/dev/null || echo "(로그 없음: $LOG)"; exit 0 ;;
 esac

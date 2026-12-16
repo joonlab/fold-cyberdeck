@@ -31,6 +31,14 @@ struct Options {
     /// 화면 기록 권한은 바이너리 해시에 묶여서, 새로 빌드한 바이너리는 재승인 전까지 캡처를 못 한다
     /// — 그 사이에도 프로토콜은 시험할 수 있어야 한다. 0 이면 끈다(운영 기본값).
     var syntheticKB = 0
+    /// 합성 모드의 델타 프레임 크기(KB). 기본 2. 키우면 페이싱이 걸려 송신 대기열이 밀린다(e2e 시험용).
+    var syntheticDeltaKB = 2
+    /// 합성 모드에서 세션 시작 뒤 이 시각(초)에 키프레임 두 배 크기의 델타 6장을 연달아 낸다(장면 전환 흉내).
+    /// 0 이면 끈다. e2e 가 «서버 스스로 버리고 키프레임을 다시 요청하는가»를 보려고 둔다.
+    var syntheticSpikeAt = 0.0
+    /// 시험 모드 — 환경변수 `DECKD_TEST_MODE=1` 로만 켠다(README «시험 모드와 e2e»).
+    /// 화면 캡처·맥 음소거·입력 주입·손쉬운 사용 권한 요청을 하지 않고, 127.0.0.1 에만 연다.
+    var testMode = false
     var displayID: CGDirectDisplayID? = nil
     var listDisplays = false
     /// 프로토콜 골든 바이트열을 찍고 끝낸다 — 폰 쪽 Protocol.kt 와 대조용(`run.sh golden`).
@@ -72,6 +80,8 @@ func parseArgs() -> Options {
         case "--bitrate":   o.bitrate = Int(it.next() ?? "") ?? o.bitrate
         case "--burst-mbps": o.burstBps = Int((Double(it.next() ?? "0") ?? 0) * 1_000_000)
         case "--synthetic": o.syntheticKB = Int(it.next() ?? "0") ?? 0
+        case "--synthetic-delta": o.syntheticDeltaKB = max(1, Int(it.next() ?? "") ?? o.syntheticDeltaKB)
+        case "--synthetic-spike": o.syntheticSpikeAt = max(0, Double(it.next() ?? "") ?? 0)
         case "--display":   o.displayID = UInt32(it.next() ?? "")
         case "--max-width": o.maxWidth = Int(it.next() ?? "") ?? o.maxWidth
         case "--list-displays": o.listDisplays = true
@@ -113,6 +123,8 @@ func parseArgs() -> Options {
                                  14" 맥북에서 보던 것과 거의 같은 물리 크기가 된다)
               --synthetic <KB>   화면을 캡처하지 않고 그 크기의 «가짜 키프레임»을 보낸다(시험용).
                                  조각화·페이싱·NACK 재전송을 TCC 권한 없이 검증한다
+              --synthetic-delta <KB>  합성 모드의 델타 프레임 크기 (기본 2)
+              --synthetic-spike <초>  합성 모드에서 그 시각에 키프레임 두 배 크기 델타 6장을 연달아 낸다(장면 전환 흉내)
               --no-cursor        맥 마우스 커서를 화면에 그리지 않는다
               --list-displays    디스플레이 목록만 출력하고 종료
               --print-protocol-golden  DISPLAYS 패킷 골든 바이트열(hex)을 출력하고 종료
@@ -125,12 +137,21 @@ func parseArgs() -> Options {
                                       키프레임 송신 예상 시간 × 1.5 가 더 크면 그 값)
               --audio-backlog-ms <n>  송신 대기열이 이 시간을 넘으면 소리 패킷을 버린다 (기본 200)
               -v, --verbose      프레임 단위 로그
+
+            시험 모드: 환경변수 DECKD_TEST_MODE=1
+              화면 캡처·맥 음소거·입력 주입·손쉬운 사용 권한 요청을 하지 않는다. 합성 프레임만 보낸다.
+              127.0.0.1 에만 열고(--bind 는 127.x 만 받는다), --token 이 꼭 있어야 한다.
+              키프레임은 첫 프레임과 요청받을 때만 낸다. e2e 는 mac/scripts/e2e.sh
             """)
             exit(0)
         default:
             FileHandle.standardError.write("알 수 없는 인자: \(a)\n".data(using: .utf8)!)
             exit(2)
         }
+    }
+    if ProcessInfo.processInfo.environment["DECKD_TEST_MODE"] == "1" {
+        o.testMode = true
+        if o.syntheticKB <= 0 { o.syntheticKB = 64 }
     }
     return o
 }
@@ -331,10 +352,11 @@ final class DeckServer {
         self.encoder = H264Encoder(bitrate: opts.bitrate)
         self.policy = SendPolicy(videoLimitMs: opts.videoBacklogMs, audioLimitMs: opts.audioBacklogMs, drainBps: opts.burstBps > 0 ? opts.burstBps : opts.bitrate * 3)
         self.opus = opts.noAudio ? nil : OpusEncoder(kbps: opts.audioKbps)
-        self.muter = MacOutputMuter(port: opts.port)
+        // 시험 모드에서는 가짜 음소거기다 — 상태만 바꾸고 로그를 남긴다(CoreAudio·복원 파일을 건드리지 않는다).
+        self.muter = MacOutputMuter(port: opts.port, dryRun: opts.testMode)
         muter.log = { log($0) }
         // 🚨 지난번 프로세스가 맥을 음소거해 둔 채 죽었으면(크래시·SIGKILL) 여기서 되돌린다.
-        muter.recoverFromFile()
+        if !opts.testMode { muter.recoverFromFile() }
         if !opts.noAudio && opus == nil { log("⚠️ Opus 인코더를 만들지 못했다 — 소리 송출 불가") }
     }
 
@@ -360,6 +382,9 @@ final class DeckServer {
         opus?.onPacket = { [weak self] pkt, ts in self?.sendAudio(pkt, timestamp: ts) }
 
         startStatsTimer()
+        if opts.testMode {
+            log("🧪 시험 모드(DECKD_TEST_MODE=1) — 화면 캡처·맥 음소거·입력 주입 없음, 합성 프레임 키 \(opts.syntheticKB)KB · 델타 \(opts.syntheticDeltaKB)KB")
+        }
         log("🎛  deckd 대기 중 — \(opts.bind):\(opts.port) (UDP)")
     }
 
@@ -388,7 +413,8 @@ final class DeckServer {
             w.u16(UInt16(Int(self.streamSize.height)))
             self.udp.send(Packet.frame(.stats, tokenTag: self.tag, body: w.data))
             self.statsTicks += 1
-            let ids = activeDisplayIDs()
+            // 시험 모드는 디스플레이를 보지 않는다(목록 조회가 화면 기록 권한 창을 띄울 수 있다).
+            let ids = self.opts.testMode ? [] : activeDisplayIDs()
             if ids != self.lastActiveIDs {
                 let first = self.lastActiveIDs.isEmpty
                 self.lastActiveIDs = ids
@@ -438,6 +464,11 @@ final class DeckServer {
 
     private func handle(_ type: PacketType, _ data: Data, _ off: Int) {
         lastHeard = Date()
+        // 시험 모드: 화면 크기·영역·대상을 바꾸는 요청은 캡처·디스플레이 API 를 부르므로 받지 않는다.
+        if opts.testMode, type == .resize || type == .view || type == .selectDisplay {
+            log("🧪 \(type) 무시(시험 모드 — 디스플레이를 건드리지 않는다)")
+            return
+        }
         switch type {
         case .hello:
             var r = ByteReader(data, offset: off)
@@ -540,6 +571,14 @@ final class DeckServer {
     }
 
     private func handleInput(_ data: Data, _ off: Int) {
+        if opts.testMode {
+            // 🧪 가짜 주입기 — 풀기만 하고 CGEvent 를 만들지 않는다. e2e 가 이 줄로 «받았다»를 확인한다.
+            guard let events = InputEvent.decodeBatch(data, offset: off) else {
+                log("🧪 입력 배치를 못 풀었다 — 버린다"); return
+            }
+            log("🧪 입력 \(events.count)개 받음(주입 안 함): \(events.map(\.label).joined(separator: " "))")
+            return
+        }
         guard let inj = injector else {
             if opts.verbose { log("⌨️  INPUT 수신했으나 injector 가 없다(스트리밍 전)") }
             return
@@ -845,7 +884,7 @@ final class DeckServer {
     private func audioCaps() -> AudioCaps {
         var f: UInt8 = 0
         if opus != nil && !audioFailed { f |= AudioCaps.canStream }
-        if MacOutputMuter.canMuteDefault() { f |= AudioCaps.canMuteMac }
+        if opts.testMode || MacOutputMuter.canMuteDefault() { f |= AudioCaps.canMuteMac }
         return AudioCaps(flags: f, sampleRate: UInt32(OpusEncoder.sampleRate), frameMs: 20)
     }
 
@@ -936,11 +975,14 @@ final class DeckServer {
 
     private var syntheticTimer: DispatchSourceTimer?
 
-    /// 캡처 없이 가짜 프레임을 보낸다. 키프레임은 `--synthetic <KB>` 크기, 델타는 2KB.
+    /// 캡처 없이 가짜 프레임을 보낸다. 키프레임은 `--synthetic <KB>` 크기, 델타는 `--synthetic-delta`(기본 2KB).
+    /// 시험 모드에서는 키프레임을 첫 프레임과 요청받을 때만 낸다 — 그래야 e2e 가 «재요청으로 나온 키프레임»을 센다.
     /// 내용은 의미가 없다 — 재는 것은 **조각이 다 도착하는가**이지 그림이 아니다.
     private func startSynthetic() {
         guard syntheticTimer == nil else { sendWelcome(); return }
         resetSendQueue()
+        // 실제 송출과 같이 세션마다 새 번호를 준다(전에는 합성 모드에서 늘 0 이었다).
+        sessionId = UInt32.random(in: 1...UInt32.max)
         streaming = true
         streamSize = CGSize(width: 1748, height: 1136)
         sendWelcome()
@@ -954,8 +996,12 @@ final class DeckServer {
             self.sendLock.lock()
             let forced = self.syntheticKeyPending; self.syntheticKeyPending = false
             self.sendLock.unlock()
-            let isKey = n % (self.opts.fps * 2) == 1 || forced   // 2초마다 + 요청받을 때 키프레임
-            let bytes = isKey ? self.opts.syntheticKB * 1024 : 2048
+            let periodic = self.opts.testMode ? n == 1 : n % (self.opts.fps * 2) == 1
+            let isKey = periodic || forced   // 2초마다(시험 모드는 처음 한 번) + 요청받을 때 키프레임
+            let spikeStart = Int(self.opts.syntheticSpikeAt * Double(self.opts.fps))
+            let spike = self.opts.syntheticSpikeAt > 0 && n > spikeStart && n <= spikeStart + 6
+            let bytes = spike ? self.opts.syntheticKB * 2048
+                      : isKey ? self.opts.syntheticKB * 1024 : self.opts.syntheticDeltaKB * 1024
             self.sendVideo(Data(count: bytes), isKeyframe: isKey, encodeMs: 1)
         }
         t.resume()
@@ -993,7 +1039,10 @@ final class DeckServer {
         sendLock.unlock()
 
         if let logLine { log(logLine) }
-        if admit == .dropAndRequestKeyframe { requestKeyframe() }
+        if admit == .dropAndRequestKeyframe {
+            if opts.testMode, opts.verbose { log("🧪 대기열 판단으로 키프레임 재요청") }
+            requestKeyframe()
+        }
         guard let (id, gen) = job else { return }
         sendQueue.async { [weak self] in
             guard let self else { return }
@@ -1161,13 +1210,27 @@ if opts.listDisplays {
 }
 
 // 바인딩 주소를 정한다 — 기본은 Tailscale 주소, 0.0.0.0 은 명시했을 때만(BindAddress).
-let bindDecision = BindAddress.decide(explicit: opts.bindExplicit, interfaces: ipv4Interfaces())
-opts.bind = bindDecision.address
-bindDecision.warnings.forEach { log($0) }
+// 시험 모드는 인터페이스를 보지 않고 127.0.0.1 에만 연다. 127.x 가 아닌 --bind 는 거절한다.
+if opts.testMode {
+    let b = opts.bindExplicit ?? BindAddress.loopback
+    guard b.hasPrefix("127.") else {
+        FileHandle.standardError.write("❌ 시험 모드(DECKD_TEST_MODE=1)는 127.x 에만 연다 — --bind \(b) 거절\n".data(using: .utf8)!)
+        exit(2)
+    }
+    guard !opts.token.isEmpty else {
+        FileHandle.standardError.write("❌ 시험 모드는 --token 이 필요하다(토큰 파일을 만들거나 읽지 않는다)\n".data(using: .utf8)!)
+        exit(2)
+    }
+    opts.bind = b
+} else {
+    let bindDecision = BindAddress.decide(explicit: opts.bindExplicit, interfaces: ipv4Interfaces())
+    opts.bind = bindDecision.address
+    bindDecision.warnings.forEach { log($0) }
+}
 
 let token = loadOrCreateToken(opts.token)
 
-if !InputInjector.accessibilityGranted() {
+if !opts.testMode && !InputInjector.accessibilityGranted() {
     log("⚠️ 「손쉬운 사용」 권한이 없다 — 키보드·마우스 주입이 조용히 무시된다.")
     log("   시스템 설정 → 개인정보 보호 및 보안 → 손쉬운 사용 에서 이 터미널 앱을 허용할 것.")
     InputInjector.promptForAccessibility()
