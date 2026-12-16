@@ -32,3 +32,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## CGVirtualDisplayPrivate.h
+
+`mac/Sources/CGVirtualDisplayPrivate/include/CGVirtualDisplayPrivate.h` 는 macOS CoreGraphics 의 비공개 클래스(CGVirtualDisplay 등) 선언만 담은 헤더다. 처음 작성자는 Khaos Tian(VirtualDisplayExp, 2021)이고, 이 레포는 같은 선언을 MIT 라이선스로 배포되는 DeskPad(https://github.com/Stengo/DeskPad, Copyright (c) 2022 Bastian Andelefski)에 들어 있는 사본을 기준으로 옮겼다. DeskPad 의 MIT 고지는 위 절과 같은 조건을 따른다.
