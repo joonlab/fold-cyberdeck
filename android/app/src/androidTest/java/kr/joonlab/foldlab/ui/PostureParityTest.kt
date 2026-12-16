@@ -93,7 +93,7 @@ class PostureParityTest {
                         onClick = {}, onButton = { _, _ -> },
                         onZoom = { _, _, _ -> }, onMacGesture = {},
                         chips = portraitChips.filterNot { it.id == "zone" }, onChip = {},
-                        serverName = "노트북", connected = true, onServerTap = {},
+                        serverName = "노트북", connected = true,
                         displayName = displayName
                     )
                 }

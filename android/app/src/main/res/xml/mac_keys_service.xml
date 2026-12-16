@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 「맥 단축키」 — 키 입력만 본다(화면 내용은 포커스된 입력칸 커서를 옮길 때만). input/MacKeysService.kt -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeViewFocused"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRequestFilterKeyEvents|flagInputMethodEditor"
+    android:canRequestFilterKeyEvents="true"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="false"
+    android:notificationTimeout="100"
+    android:description="@string/mac_keys_desc" />

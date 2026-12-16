@@ -51,6 +51,14 @@ object Proto {
      */
     const val SELECT_DISPLAY: Byte = 0x63
 
+    // ── 오디오 (2026-11-08) — deckd README «오디오» 절이 정본. 본문 형식은 [AudioCaps]·[AudioPacket]·[AudioState].
+    /** 클라 → 서버: 소리를 어디서 낼지. 본문: u8 mode ([AudioMode]). 세션 주인만 보낼 수 있다. */
+    const val AUDIO_MODE: Byte = 0x70
+    /** 서버 → 클라: Opus 프레임. 모드 1·2 일 때만 온다. */
+    const val AUDIO: Byte = 0x71
+    /** 서버 → 클라: 적용된 모드·맥 음소거 상태. AUDIO_MODE 를 받을 때와 5초마다. */
+    const val AUDIO_STATE: Byte = 0x72
+
     // 입력 종류
     const val K_KEY_DOWN: Byte = 1
     const val K_KEY_UP: Byte = 2
@@ -210,4 +218,151 @@ object DisplayList {
         }
         return out
     }
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 오디오 (2026-11-08) — deckd `Protocol.swift` 의 AudioMode·AudioCaps·AudioPacket·AudioState 와 바이트 단위로 같다.
+// 골든은 [AudioGolden] — `deckd/run.sh golden` 이 `AUDIO_GOLDEN_<이름>` 상수를 `deckd --print-audio-golden` 과 대조하고,
+// ProtocolGoldenTest(A01~) 가 이 파일의 인코더·디코더가 그 상수를 그대로 만들고 읽는지 본다.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 소리를 어디서 내나. [wire] 는 와이어 값 그대로. */
+enum class AudioMode(val wire: Int, val label: String, val short: String) {
+    /** 맥에서만(기본). 서버는 소리를 캡처·전송하지 않는다 — 지금까지와 같다. */
+    Mac(0, "맥에서", "맥"),
+    /** 이 기기로만. 서버가 맥 기본 출력을 음소거한다(끝나면 원래대로). */
+    Device(1, "이 기기로", "폰"),
+    /** 둘 다. 보내고 맥 출력은 그대로. */
+    Both(2, "둘 다", "둘");
+
+    /** 칩을 누를 때의 순서 — 맥 → 폰 → 둘 → 맥 */
+    fun next() = when (this) { Mac -> Device; Device -> Both; Both -> Mac }
+
+    companion object {
+        fun of(wire: Int): AudioMode = entries.firstOrNull { it.wire == wire } ?: Mac
+    }
+}
+
+/**
+ * WELCOME 꼬리(기존 11바이트 뒤 8바이트)의 오디오 제원.
+ * ```
+ * u8 audioCaps · u8 audioCodec(1=Opus) · u8 channels · u32 sampleRate · u8 frameMs
+ * ```
+ * WELCOME 본문이 19바이트 미만이면 «오디오를 모르는 deckd» — [decodeWelcome] 이 null 을 준다.
+ */
+data class AudioCaps(
+    val flags: Int,
+    val codec: Int = CODEC_OPUS,
+    val channels: Int = 2,
+    val sampleRate: Long = 48_000,
+    val frameMs: Int = 20
+) {
+    val canStream get() = flags and CAN_STREAM != 0
+    val canMuteMac get() = flags and CAN_MUTE_MAC != 0
+    /** 이 클라가 실제로 재생할 수 있는 제원인가(Opus 48k 스테레오 20ms) */
+    val playable get() = canStream && codec == CODEC_OPUS && channels == 2 && sampleRate == 48_000L && frameMs == 20
+
+    fun encode(): ByteArray = byteArrayOf(
+        flags.toByte(), codec.toByte(), channels.toByte(),
+        (sampleRate ushr 24).toByte(), (sampleRate ushr 16).toByte(), (sampleRate ushr 8).toByte(), sampleRate.toByte(),
+        frameMs.toByte()
+    )
+
+    companion object {
+        const val CAN_STREAM = 1
+        const val CAN_MUTE_MAC = 2
+        const val CODEC_OPUS = 1
+        const val WELCOME_OLD = 11
+        const val WELCOME_LEN = 19
+
+        /** WELCOME **본문**([off] = 본문 시작, [end] = 패킷 끝)에서 꼬리를 읽는다. 없으면 null. */
+        fun decodeWelcome(buf: ByteArray, off: Int, end: Int): AudioCaps? {
+            if (end - off < WELCOME_LEN || end > buf.size) return null
+            var i = off + WELCOME_OLD
+            fun u8() = buf[i++].toInt() and 0xff
+            val f = u8(); val c = u8(); val ch = u8()
+            val sr = (u8().toLong() shl 24) or (u8().toLong() shl 16) or (u8().toLong() shl 8) or u8().toLong()
+            val ms = u8()
+            return AudioCaps(f, c, ch, sr, ms)
+        }
+    }
+}
+
+/**
+ * AUDIO(0x71) 본문.
+ * ```
+ * u32 sessionId · u32 seq · u32 timestamp(48kHz 샘플 수, 프레임마다 +960) · u8 codec(1) · u8 count
+ * count × { u16 len · len 바이트 Opus 패킷 }      [0] = seq 의 프레임, [i] = seq−i 의 프레임
+ * ```
+ * 32비트 값은 부호 그대로 Int 에 담는다(랩 비교는 `(a - b)` 의 부호로).
+ */
+class AudioPacket(val sessionId: Int, val seq: Int, val timestamp: Int, val codec: Int, val frames: List<ByteArray>) {
+    fun encode(): ByteArray {
+        val n = minOf(frames.size, 255)
+        val b = ByteBuffer.allocate(HEADER_BYTES + frames.take(n).sumOf { 2 + minOf(it.size, 65535) }).order(ByteOrder.BIG_ENDIAN)
+        b.putInt(sessionId); b.putInt(seq); b.putInt(timestamp); b.put(codec.toByte()); b.put(n.toByte())
+        for (f in frames.take(n)) { val l = minOf(f.size, 65535); b.putShort(l.toShort()); b.put(f, 0, l) }
+        return b.array()
+    }
+
+    companion object {
+        const val HEADER_BYTES = 14
+
+        /** 깨진(잘린) 패킷이면 null — 반쪽 프레임은 디코더에 넣지 않는다. */
+        fun decode(buf: ByteArray, off: Int, end: Int): AudioPacket? {
+            if (end - off < HEADER_BYTES || end > buf.size) return null
+            val b = ByteBuffer.wrap(buf, off, end - off).order(ByteOrder.BIG_ENDIAN)
+            val sid = b.int; val seq = b.int; val ts = b.int
+            val codec = b.get().toInt() and 0xff
+            val n = b.get().toInt() and 0xff
+            val frames = ArrayList<ByteArray>(n)
+            repeat(n) {
+                if (b.remaining() < 2) return null
+                val len = b.short.toInt() and 0xffff
+                if (b.remaining() < len) return null
+                val f = ByteArray(len); b.get(f); frames.add(f)
+            }
+            return AudioPacket(sid, seq, ts, codec, frames)
+        }
+    }
+}
+
+/**
+ * AUDIO_STATE(0x72) 본문: `u8 mode(적용된 값) · u8 flags · u16 kbps`.
+ * flags bit0 전송 중 · bit1 맥이 조용함 · bit2 음소거 요청을 못 들어줌 · bit3 이 서버는 지금 소리를 못 보냄.
+ */
+data class AudioState(val mode: Int, val flags: Int, val kbps: Int) {
+    val applied get() = AudioMode.of(mode)
+    val streaming get() = flags and STREAMING != 0
+    val macMuted get() = flags and MAC_MUTED != 0
+    val muteFailed get() = flags and MUTE_FAILED != 0
+    val unavailable get() = flags and UNAVAILABLE != 0
+
+    fun encode(): ByteArray = byteArrayOf(mode.toByte(), flags.toByte(), (kbps ushr 8).toByte(), kbps.toByte())
+
+    companion object {
+        const val STREAMING = 1
+        const val MAC_MUTED = 2
+        const val MUTE_FAILED = 4
+        const val UNAVAILABLE = 8
+
+        fun decode(buf: ByteArray, off: Int, end: Int): AudioState? {
+            if (end - off < 4 || end > buf.size) return null
+            return AudioState(buf[off].toInt() and 0xff, buf[off + 1].toInt() and 0xff,
+                              ((buf[off + 2].toInt() and 0xff) shl 8) or (buf[off + 3].toInt() and 0xff))
+        }
+    }
+}
+
+/**
+ * 오디오 골든 — `deckd --print-audio-golden` 의 출력(본문 hex). `deckd/run.sh golden` 이 이 상수들을 grep 해 대조한다
+ * (이름 형식 `AUDIO_GOLDEN_<이름> = "hex"` 를 바꾸면 대조가 ⚠️ 로 빠진다).
+ * 이 파일의 인코더·디코더가 같은 바이트를 만들고 읽는지는 ProtocolGoldenTest 의 A01~A05 가 잰다.
+ */
+object AudioGolden {
+    const val AUDIO_GOLDEN_WELCOME = "a1b2c3d407d8051801003c0301020000bb8014"
+    const val AUDIO_GOLDEN_AUDIO_MODE = "01"
+    const val AUDIO_GOLDEN_AUDIO_STATE = "01030060"
+    const val AUDIO_GOLDEN_AUDIO = "a1b2c3d4ffffffff00012c0001020003fcfffe0002fc01"
 }

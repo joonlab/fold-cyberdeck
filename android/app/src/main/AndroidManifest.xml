@@ -37,11 +37,26 @@
             android:exported="true"
             android:screenOrientation="fullUser"
             android:resizeableActivity="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+
+        <!-- 「맥 단축키」 — 폰 전체에서 맥 습관 단축키. 켜기: adb 로 enabled_accessibility_services 에 덧붙인다(README). -->
+        <service
+            android:name=".input.MacKeysService"
+            android:exported="false"
+            android:label="맥 단축키"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/mac_keys_service" />
+        </service>
     </application>
 </manifest>

@@ -22,7 +22,13 @@ data class DeckStats(
     val connected: Boolean = false,
     /** 맥이 알려 준 디스플레이 목록(DISPLAYS). 옛 deckd 면 비어 있다. */
     val displays: List<DisplayInfo> = emptyList(),
-    val note: String = ""
+    val note: String = "",
+    /** WELCOME 꼬리의 오디오 제원. null = 아직 모르거나 **오디오를 모르는 옛 deckd**(WELCOME 11바이트). */
+    val audioCaps: AudioCaps? = null,
+    /** 서버가 마지막으로 알려 준 소리 상태(AUDIO_STATE). 칩의 «지금 모드» 표시는 이것 기준. */
+    val audioState: AudioState? = null,
+    /** 폰 쪽 재생 상태(지터 버퍼·RMS). 소리를 안 받는 중이면 null. */
+    val audio: AudioPlayStats? = null
 )
 
 /**
@@ -78,6 +84,17 @@ class DeckClient(
     @Volatile private var displays: List<DisplayInfo> = emptyList()
     @Volatile private var viewportW = 0
     @Volatile private var viewportH = 0
+
+    // ── 소리 (README «소리» 절)
+    /** 사용자가 고른 모드. 끊겼다 다시 붙어도 유지된다 — 맥별 기억은 화면(MainActivity)이 prefs 로 한다. */
+    @Volatile var wantedAudio: AudioMode = AudioMode.Mac; private set
+    @Volatile private var audioCaps: AudioCaps? = null
+    @Volatile private var audioState: AudioState? = null
+    @Volatile private var lastAudioModeSentAt = 0L
+    @Volatile private var lastAudioModeSent = -1
+    /** 받아쓰기 중에는 재생 소리를 0 으로 — 스피커 소리가 마이크로 들어가지 않게 */
+    @Volatile private var audioDucked = false
+    val audio = AudioPlayer(onLog = { onLog(it) })
 
     /** 재조립 중인 프레임. UDP 라 조각이 뒤섞이거나 사라진다 — 오래된 것은 버린다. */
     private class Pending(val count: Int, val key: Boolean) {
@@ -143,12 +160,26 @@ class DeckClient(
 
     fun disconnect(keepLast: Boolean = false) {
         if (!keepLast) last = null
-        try { if (gotWelcome) send(Proto.frame(Proto.BYE, tag)) } catch (_: Exception) {}
+        // 🚨 BYE 는 큐를 거치지 않고 옛 소켓으로 **직접** 보낸 뒤 닫는다.
+        //    전에는 BYE 를 큐에 넣자마자 송신 스레드를 끊고 큐를 비워서 BYE 가 사실상 안 나갔다.
+        //    소리 «이 기기로»(맥 음소거) 중이면 서버가 10초 무응답까지 맥을 음소거한 채 둔다 — 그래서 고쳤다.
+        //    UI 스레드에서 불리므로 송신은 IO 로 넘긴다(NetworkOnMainThreadException).
+        val oldSock = socket
+        val bye = if (gotWelcome) Proto.frame(Proto.BYE, tag) else null
+        val h = host; val pt = port
         jobs.forEach { it.cancel() }; jobs.clear()
         sender?.interrupt(); sender = null
         sendQueue.clear()
-        try { socket?.close() } catch (_: Exception) {}
         socket = null
+        if (oldSock != null) {
+            Thread({
+                try { if (bye != null && h != null) oldSock.send(DatagramPacket(bye, bye.size, h, pt)) } catch (_: Exception) {}
+                try { oldSock.close() } catch (_: Exception) {}
+            }, "deck-bye").apply { isDaemon = true; start() }
+        }
+        audio.stop()
+        audioCaps = null
+        audioState = null
         gotWelcome = false
         buttonMask = 0
         sessionId = 0
@@ -197,6 +228,38 @@ class DeckClient(
     }
 
     fun requestKeyframe() { if (gotWelcome) send(Proto.frame(Proto.KEYFRAME_REQ, tag)) }
+
+    /**
+     * 소리를 어디서 낼지 고른다. 붙어 있고 서버가 소리를 보낼 수 있으면 바로 AUDIO_MODE 를 보낸다.
+     * 아직 안 붙었으면 기억만 해 두고 WELCOME 때 보낸다.
+     */
+    fun setAudioMode(m: AudioMode) {
+        wantedAudio = m
+        if (m == AudioMode.Mac) audio.stop()
+        if (gotWelcome && audioCaps?.canStream == true) sendAudioMode(force = true)
+    }
+
+    /** 받아쓰기가 듣는 동안 재생을 0 으로(디코딩은 계속 — 끝나면 바로 이어진다) */
+    fun setAudioDucked(d: Boolean) { audioDucked = d; audio.setMuted(d) }
+
+    /**
+     * 서버가 소리를 못 보내면(옛 deckd·`--no-audio`·제원이 다름) 실제로 원하는 값은 «맥에서»다.
+     * 옛 deckd 에는 아예 보내지 않는다(보내도 모르는 타입이라 버린다).
+     */
+    private fun effectiveAudio(): AudioMode =
+        if (audioCaps?.playable == true) wantedAudio else AudioMode.Mac
+
+    private fun sendAudioMode(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastAudioModeSentAt < 500) return   // AUDIO_STATE 가 연달아 와도 조르지 않는다
+        val m = effectiveAudio()
+        // 같은 값을 50ms 안에 또 보내지 않는다 — WELCOME 과 setAudioMode 가 같은 순간에 겹치면 두 번 나갔다
+        if (m.wire == lastAudioModeSent && now - lastAudioModeSentAt < 50) return
+        lastAudioModeSentAt = now
+        lastAudioModeSent = m.wire
+        send(Proto.frame(Proto.AUDIO_MODE, tag, byteArrayOf(m.wire.toByte())))
+        Log.i(TAG, "AUDIO_MODE → ${m.wire} (${m.label})")
+    }
 
     /**
      * 이 맥 화면을 보여 달라. 서버가 캡처를 다시 걸고 WELCOME(새 스트림 크기)과 DISPLAYS 를 다시 준다.
@@ -259,6 +322,8 @@ class DeckClient(
                 Proto.VIDEO   -> handleVideo(buf, len)
                 Proto.STATS   -> handleStats(buf, len)
                 Proto.DISPLAYS -> DisplayList.decode(buf, Proto.HEADER, len)?.let { displays = it }
+                Proto.AUDIO   -> handleAudio(buf, len)
+                Proto.AUDIO_STATE -> handleAudioState(buf, len)
                 Proto.PONG    -> {
                     val b = ByteBuffer.wrap(buf, Proto.HEADER, 8).order(ByteOrder.BIG_ENDIAN)
                     latencyMs = (System.currentTimeMillis() - b.long).toInt().coerceIn(0, 9999)
@@ -270,17 +335,43 @@ class DeckClient(
     private fun handleWelcome(buf: ByteArray, len: Int) {
         if (len < Proto.HEADER + 11) return
         val b = ByteBuffer.wrap(buf, Proto.HEADER, 11).order(ByteOrder.BIG_ENDIAN)
+        val prevSession = sessionId
         sessionId = b.int
         val w = b.short.toInt() and 0xffff
         val h = b.short.toInt() and 0xffff
         b.get()                     // codec
+        if (sessionId != prevSession) audio.stop()      // 다른 세션의 소리는 이어 붙이지 않는다
+        // 오디오 꼬리 — 19바이트 미만이면 오디오를 모르는 deckd(null)
+        audioCaps = AudioCaps.decodeWelcome(buf, Proto.HEADER, len)
         gotWelcome = true
+        // WELCOME 마다(같은 세션이어도) 원하는 모드가 «맥에서»가 아니면 다시 알린다 —
+        // 서버는 HELLO 뒤 3초 안에 확인이 없으면 모드 0 으로 돌아간다.
+        if (audioCaps?.playable == true && wantedAudio != AudioMode.Mac) sendAudioMode(force = true)
         if (w != streamW || h != streamH) {
             streamW = w; streamH = h
             pending.clear()
             decoder.setSize(w, h)
             onLog("WELCOME — 스트림 ${w}x${h}")
         }
+    }
+
+    private fun handleAudio(buf: ByteArray, len: Int) {
+        if (!gotWelcome) return
+        val p = AudioPacket.decode(buf, Proto.HEADER, len) ?: return
+        if (p.sessionId != sessionId) return                  // 다른 세션(서버 재시작)의 잔여 패킷
+        if (p.codec != AudioCaps.CODEC_OPUS) return
+        if (effectiveAudio() == AudioMode.Mac) return         // 끈 뒤에 늦게 온 것
+        if (!audio.isRunning()) { audio.start(); audio.setMuted(audioDucked) }
+        audio.offer(p)
+    }
+
+    private fun handleAudioState(buf: ByteArray, len: Int) {
+        val st = AudioState.decode(buf, Proto.HEADER, len) ?: return
+        audioState = st
+        // UDP 유실 대비: 적용된 값이 원하는 값과 다르면 다시 보낸다.
+        // 서버가 «못 보냄»(bit3)이면 조르지 않는다 — 들어줄 수 없는 요청이다.
+        if (gotWelcome && audioCaps?.canStream == true && !st.unavailable && st.mode != effectiveAudio().wire) sendAudioMode()
+        if (st.mode == AudioMode.Mac.wire && audio.isRunning() && effectiveAudio() == AudioMode.Mac) audio.stop()
     }
 
     private fun handleStats(buf: ByteArray, len: Int) {
@@ -416,7 +507,10 @@ class DeckClient(
                     lostFragments = lostFrames.get(),
                     connected = alive,
                     displays = if (alive) displays else emptyList(),
-                    note = decoder.lastError ?: ""
+                    note = decoder.lastError ?: "",
+                    audioCaps = if (alive) audioCaps else null,
+                    audioState = if (alive) audioState else null,
+                    audio = if (audio.isRunning()) audio.stats() else null
                 )
             )
             if (!alive) gotWelcome = false   // 끊기면 다음 keepAlive 가 HELLO 를 다시 보낸다

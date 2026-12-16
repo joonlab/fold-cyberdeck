@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import DeckCore
 
 /// UDP 단일 소켓 서버.
 ///
@@ -15,7 +16,8 @@ final class UDPServer {
     private var peer: sockaddr_in?
     private var peerLastSeen: Date = .distantPast
 
-    var onPacket: ((PacketType, Data, Int) -> Void)?
+    /// 마지막 인자는 보낸 주소. 세션 주인 판정은 DeckServer 가 한다(HELLO 를 보낸 쪽만 주인).
+    var onPacket: ((PacketType, Data, Int, sockaddr_in) -> Void)?
 
     init(bindHost: String, port: UInt16) throws {
         fd = socket(AF_INET, SOCK_DGRAM, 0)
@@ -66,11 +68,35 @@ final class UDPServer {
                 guard let (type, off) = Packet.parse(data, expectedTag: expectedTag) else {
                     continue  // 토큰 불일치·쓰레기 패킷은 조용히 버린다
                 }
-                self.peerLock.lock()
-                self.peer = from
-                self.peerLastSeen = Date()
-                self.peerLock.unlock()
-                self.onPacket?(type, data, off)
+                // 🚨 예전엔 «아무 패킷이나» 보낸 쪽을 피어로 삼았다. 그러면 백그라운드에 떠 있는 다른 뷰어의
+                //    PING 하나만으로 영상이 그쪽으로 새서, 보고 있던 폰 화면이 끊겼다(2026-10-20 실측: 노트북 DeckView ↔ 폰).
+                //    이제 피어는 HELLO 로만 바뀐다(adopt).
+                self.onPacket?(type, data, off, from)
+            }
+        }
+    }
+
+    /// 이 주소를 세션 주인으로 삼는다(HELLO).
+    func adopt(_ from: sockaddr_in) {
+        peerLock.lock(); peer = from; peerLastSeen = Date(); peerLock.unlock()
+    }
+
+    /// 주인이 보낸 패킷이면 생존 시각을 갱신하고 true.
+    func touchIfPeer(_ from: sockaddr_in) -> Bool {
+        peerLock.lock(); defer { peerLock.unlock() }
+        guard let p = peer, p.sin_addr.s_addr == from.sin_addr.s_addr, p.sin_port == from.sin_port else { return false }
+        peerLastSeen = Date()
+        return true
+    }
+
+    /// 주인이 아닌 쪽에 답할 때(PONG) — 피어를 바꾸지 않는다.
+    func send(_ data: Data, to: sockaddr_in) {
+        var to = to
+        _ = data.withUnsafeBytes { raw in
+            withUnsafePointer(to: &to) { p in
+                p.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(fd, raw.baseAddress, raw.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
             }
         }
     }
@@ -113,4 +139,22 @@ final class UDPServer {
 struct DeckError: Error, CustomStringConvertible {
     let description: String
     static func msg(_ s: String) -> DeckError { DeckError(description: s) }
+}
+
+/// 지금 올라와 있는 IPv4 인터페이스(이름·주소). 바인딩 주소 고르기([BindAddress.decide])에 쓴다.
+func ipv4Interfaces() -> [BindAddress.Interface] {
+    var head: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&head) == 0, let first = head else { return [] }
+    defer { freeifaddrs(head) }
+    var out: [BindAddress.Interface] = []
+    for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
+        let ifa = p.pointee
+        guard let sa = ifa.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET),
+              ifa.ifa_flags & UInt32(IFF_UP) != 0 else { continue }
+        var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+        out.append(BindAddress.Interface(name: String(cString: ifa.ifa_name), ipv4: String(cString: buf)))
+    }
+    return out
 }

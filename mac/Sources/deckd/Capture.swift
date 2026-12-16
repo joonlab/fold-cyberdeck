@@ -11,6 +11,11 @@ import AppKit
 final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private let videoQueue = DispatchQueue(label: "deck.capture")
+    private let audioQueue = DispatchQueue(label: "deck.capture.audio")
+    /// 소리도 잡나. AUDIO_MODE 가 1·2 일 때만 켠다 — 0 이면 지금까지와 똑같이 화면만 잡는다.
+    private(set) var audioEnabled = false
+    /// 소리 샘플(48kHz 스테레오 Float32). [audioQueue] 에서 불린다.
+    var onAudio: ((CMSampleBuffer) -> Void)?
     private(set) var displayID: CGDirectDisplayID = 0
     private(set) var displayBounds: CGRect = .zero
     private(set) var outputSize: CGSize = .zero
@@ -159,6 +164,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = showsCursor           // 참고한 원격 앱처럼 맥 커서가 화면에 같이 보여야 한다
         cfg.queueDepth = 5
+        applyAudio(cfg)
         cfg.scalesToFit = true
         cfg.colorSpaceName = CGColorSpace.sRGB
         if let r = sourceRect { cfg.sourceRect = r; cfg.scalesToFit = true }
@@ -166,8 +172,11 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
         let s = SCStream(filter: filter, configuration: cfg, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+        // 오디오 출력은 늘 붙여 둔다 — 실제로 샘플이 오는지는 capturesAudio 가 정한다.
+        try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
         try await s.startCapture()
         stream = s
+        lastConfig = cfg
     }
 
     /// 해상도나 크롭이 바뀌면 그 자리에서 갈아끼운다(재접속 없이).
@@ -183,19 +192,45 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.scalesToFit = true
         cfg.colorSpaceName = CGColorSpace.sRGB
         if let r = sourceRect { cfg.sourceRect = r }
+        applyAudio(cfg)
         try await s.updateConfiguration(cfg)
         outputSize = size
+        lastConfig = cfg
+    }
+
+    /// 마지막으로 건 설정 — 소리만 켜고 끌 때 화면 설정을 그대로 두려고 들고 있는다.
+    private var lastConfig: SCStreamConfiguration?
+
+    private func applyAudio(_ cfg: SCStreamConfiguration) {
+        cfg.capturesAudio = audioEnabled
+        cfg.sampleRate = 48_000
+        cfg.channelCount = 2
+        // deckd 는 소리를 안 내지만, 혹시 같은 프로세스가 내는 소리가 되울리지 않게 막는다.
+        cfg.excludesCurrentProcessAudio = true
+    }
+
+    /// 소리 캡처를 켜고 끈다. 돌고 있는 화면 스트림에 **그 자리에서** 반영한다(재접속·키프레임 없이).
+    func setAudio(_ on: Bool) async throws {
+        audioEnabled = on
+        guard let s = stream, let cfg = lastConfig else { return }   // 아직 안 돌면 다음 start 가 반영한다
+        applyAudio(cfg)
+        try await s.updateConfiguration(cfg)
     }
 
     func stop() async {
         guard let s = stream else { return }
         try? await s.stopCapture()
         stream = nil
+        lastConfig = nil
     }
 
     // MARK: - SCStreamOutput
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio {
+            if audioEnabled, CMSampleBufferIsValid(sampleBuffer) { onAudio?(sampleBuffer) }
+            return
+        }
         guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
         // 화면이 안 바뀐 프레임은 status 가 .complete 가 아니다. 그대로 인코딩하면 대역만 먹는다.
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],

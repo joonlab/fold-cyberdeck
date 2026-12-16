@@ -1,0 +1,14 @@
+// FoldLab 빌드 설정. project.yml 의 configFiles 가 Debug·Release 둘 다 이 파일을 쓴다.
+//
+// 서명 팀 ID 는 레포에 넣지 않는다. 각자 ios/Local.xcconfig(gitignore)를 만들어 적는다:
+//   DEVELOPMENT_TEAM = XXXXXXXXXX
+//   DECK_SERVERS = 노트북@my-laptop.example:8790
+// Local.xcconfig 가 없으면 아래 빈 값 그대로 빌드된다(시뮬레이터 빌드는 된다, 실기기 서명만 안 된다).
+// 명령줄에서 xcodebuild ... DEVELOPMENT_TEAM=<팀 ID> 로 줘도 된다(명령줄 값이 가장 우선).
+
+DEVELOPMENT_TEAM =
+// 접속할 맥 목록. 형식은 config.example.properties 의 deck.servers 와 같다.
+DECK_SERVERS =
+
+// 파일이 없어도 오류가 나지 않는 include(물음표).
+#include? "Local.xcconfig"

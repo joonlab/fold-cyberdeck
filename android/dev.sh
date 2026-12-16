@@ -21,6 +21,18 @@ pick_device() {
   local all; all=$(adb devices | awk '$2=="device"{print $1}')
   echo "$all" | grep ':5555$' | head -1 | grep . || echo "$all" | head -1
 }
+# 「맥 단축키」 접근성 서비스 — 🚨 재설치하면 시스템이 enabled_accessibility_services 에서 빼 버린다
+#   (2026-10-12 실측). 설치할 때마다 남의 서비스는 그대로 두고 우리 것만 다시 덧붙인다.
+MACKEYS="$PKG/$PKG.input.MacKeysService"
+enable_mackeys() {
+  sleep 2
+  local cur; cur=$(adb -s "$S" shell settings get secure enabled_accessibility_services | tr -d '\r')
+  case "$cur" in *"$MACKEYS"*) echo "⌨️  맥 단축키: 켜져 있음"; return ;; esac
+  [ "$cur" = "null" ] || [ -z "$cur" ] && cur="$MACKEYS" || cur="$cur:$MACKEYS"
+  adb -s "$S" shell settings put secure enabled_accessibility_services "$cur"
+  adb -s "$S" shell settings put secure accessibility_enabled 1
+  echo "⌨️  맥 단축키: 다시 켰다"
+}
 S=""
 need_device() {
   S="$(pick_device)"
@@ -37,11 +49,12 @@ case "${1:-run}" in
   build)
     "$P/gradlew" -p "$P" assembleDebug ;;
   install)
-    need_device; adb -s "$S" install -r "$APK" ;;
+    need_device; adb -s "$S" install -r "$APK"; enable_mackeys ;;
   run)    # 빌드 → 설치 → 실행 (가장 자주 쓰는 것)
     need_device
     "$P/gradlew" -p "$P" assembleDebug
     adb -s "$S" install -r "$APK"
+    enable_mackeys
     adb -s "$S" shell am start -n $PKG/.MainActivity
     echo "✅ 폰에서 FoldLab 이 떴습니다" ;;
 
