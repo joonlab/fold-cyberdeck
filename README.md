@@ -53,9 +53,9 @@
 - **맥 여러 대·보조 모니터 전환** — 서버 태그로 맥을, 디스플레이 태그로 화면을 고릅니다.
 - **상주와 권한 유지** — launchd로 상주하고, 자체 서명 인증서로 서명해 재빌드해도 macOS 권한(TCC)이 유지됩니다.
 - **끊기면 캡처 정지** — 폰이 BYE를 보내거나 10초간 패킷이 없으면 화면 캡처를 멈춥니다.
-- **맥 소리 받기** — 소리를 맥에서 낼지, 폰으로 받을지, 둘 다일지 고릅니다. 맥은 ScreenCaptureKit 오디오를 Opus(48kHz 스테레오, 20ms)로 보내고, 폰은 적응형 지터 버퍼로 재생합니다. «이 기기로»를 고르면 맥 스피커를 잠시 음소거하고 끝나면 원래 값으로 되돌립니다.
+- **맥 소리 받기** — 소리를 맥에서 낼지, 폰으로 받을지, 둘 다일지 고릅니다. 맥은 ScreenCaptureKit 오디오를 Opus(48kHz 스테레오, 20ms)로 보내고, 폰은 적응형 지터 버퍼로 재생합니다. **이 기기로**를 고르면 맥 스피커를 잠시 음소거하고 끝나면 원래 값으로 되돌립니다.
 - **맥 배열 블루투스 키보드** — 폰에 붙인 물리 키보드의 키를 키코드로 보내 한글·일본어 조합을 맥 입력기에 맡깁니다. ^Space로 맥 입력 소스를 바꾸고, ⌘⌥^⇧는 쥔 동안만 눌린 상태로 둡니다. 폰 전체에서 맥 습관 단축키를 쓰는 접근성 서비스 「맥 단축키」도 들어 있습니다.
-- **디코드 지연 단축** — SPS에 «재정렬 없음»을 써 넣어 폰 디코더가 프레임을 쌓아 두지 않게 했습니다. 디코드에서 화면까지 340ms가 40ms가 됐습니다.
+- **디코드 지연 단축** — SPS에 "재정렬 없음"을 써 넣어 폰 디코더가 프레임을 쌓아 두지 않게 했습니다. 디코드에서 화면까지 340ms가 40ms가 됐습니다.
 - **iPhone·iPad 판** — `ios/` 에 SwiftUI 판이 있습니다. 같은 deckd 에 붙고 프로토콜 파일은 deckd 것을 그대로 복사해 씁니다. 실기기 설치는 아직 확인하지 않았습니다.
 
 ## 구조
@@ -77,7 +77,7 @@ flowchart LR
 ```
 
 - 모든 패킷에 `SHA-256(토큰)` 앞 8바이트를 태그로 붙이고, 태그가 맞지 않는 패킷은 버립니다.
-- deckd는 기본으로 Tailscale 주소에만 바인딩합니다. 자세한 내용은 아래 «보안 모델»에 있습니다.
+- deckd는 기본으로 Tailscale 주소에만 바인딩합니다. 자세한 내용은 아래 [보안 모델](#보안-모델) 절에 있습니다.
 - 폰과 맥의 프로토콜이 바이트 단위로 같은지는 `mac/run.sh golden`으로 대조합니다.
 
 | 폴더 | 내용 |
@@ -99,6 +99,8 @@ flowchart LR
 - **바인딩.** `--bind` 를 주지 않으면 deckd 는 Tailscale 주소를 찾아 그 주소에서만 받습니다. Tailscale 주소로 보는 것은 utun 인터페이스에 붙은 100.64.0.0/10 주소뿐입니다. 휴대폰 핫스팟처럼 en0 에 같은 대역 주소가 붙는 경우는 Tailscale 로 보지 않습니다. 찾지 못하면 127.0.0.1 로 엽니다(이 맥 밖에서는 접속할 수 없습니다). 모든 인터페이스(`0.0.0.0`)는 `--bind 0.0.0.0` 을 직접 준 경우에만 열고, 그때는 기동 로그에 경고를 찍습니다. `run.sh` 는 Tailscale 주소를 못 찾으면 띄우지 않고 멈춥니다.
 - **세션 주인은 한 기기입니다.** 마지막으로 HELLO 를 보낸 기기만 영상을 받고 입력을 보낼 수 있습니다. 다른 기기는 PING 에 PONG 만 받습니다.
 - **토큰 파일** `~/.config/deckd/token` 은 처음 실행할 때 만들고 권한을 600 으로 둡니다.
+
+보안 문제는 GitHub 저장소의 Security 탭 → Report a vulnerability(비공개 제보)로 알려 주세요.
 
 ## 준비물
 
@@ -135,6 +137,24 @@ cd android
 ```
 
 앱이 뜨면 「토큰 설정」에 1단계에서 본 토큰을 넣습니다. 서버 목록은 소스에 박혀 있지 않고 빌드할 때 `BuildConfig.DECK_SERVERS`로 들어갑니다. `local.properties` 대신 환경변수 `DECK_SERVERS`나 `-Pdeck.servers=...`로 줘도 됩니다. JDK 경로가 다르면 `JAVA_HOME`, SDK 경로가 다르면 `ANDROID_HOME`을 먼저 설정하세요.
+
+### 3. iPhone·iPad (선택)
+
+```bash
+cd ios
+xcodegen generate
+# 실기기에 설치하려면 서명 팀 ID 와 접속할 맥 목록을 Local.xcconfig 에 적는다(아래)
+xcodebuild -project FoldLab.xcodeproj -scheme FoldLab -destination 'generic/platform=iOS' -allowProvisioningUpdates build
+```
+
+팀 ID 는 레포에 넣지 않습니다. `ios/Local.xcconfig`(gitignore 에 들어 있음)를 만들어 아래처럼 적습니다.
+
+```
+DEVELOPMENT_TEAM = XXXXXXXXXX
+DECK_SERVERS = 노트북@<맥의 Tailscale 주소 또는 이름>:8790
+```
+
+`project.yml` 이 `ios/Config.xcconfig` 를 빌드 설정 파일로 쓰고, `Config.xcconfig` 는 `#include? "Local.xcconfig"` 로 이 파일을 읽습니다. 물음표가 붙은 include 라 파일이 없어도 빌드는 그대로 됩니다(시뮬레이터 빌드는 되고 실기기 서명만 안 됩니다). 자세한 내용은 `ios/README.md` 에 있습니다.
 
 ## 알려진 한계
 
