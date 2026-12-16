@@ -121,7 +121,8 @@ func parseArgs() -> Options {
               --no-audio         소리 송출을 끈다(클라의 «이 기기로/둘 다» 요청을 받지 않는다)
               --audio-kbps <n>   Opus 목표 비트레이트 (기본 96)
               --print-audio-golden  오디오 패킷 골든(이름=hex)을 출력하고 종료
-              --video-backlog-ms <n>  송신 대기열이 이 시간을 넘으면 영상을 버리고 키프레임 요청 (기본 300)
+              --video-backlog-ms <n>  송신 대기열이 이 시간을 넘으면 영상을 버리고 키프레임 요청 (기본 300.
+                                      키프레임 송신 예상 시간 × 1.5 가 더 크면 그 값)
               --audio-backlog-ms <n>  송신 대기열이 이 시간을 넘으면 소리 패킷을 버린다 (기본 200)
               -v, --verbose      프레임 단위 로그
             """)
@@ -245,6 +246,9 @@ final class DeckServer {
     private var lastDropLog: Double = 0                  // sendLock
     /// 합성 모드에서 키프레임 요청을 받았나(합성 송출은 인코더를 거치지 않는다). sendLock
     private var syntheticKeyPending = false
+    /// 대기열에 들어갔지만 아직 다 보내지 못한 키프레임 수. 0 보다 크면 소리 기준을 완화한다.
+    /// 넣을 때 +1, sendQueue 작업이 끝날 때 -1(세대와 상관없이). sendLock
+    private var keyframesInFlight = 0
 
     private static func nowSec() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
 
@@ -270,6 +274,12 @@ final class DeckServer {
         return true
     }
 
+    /// 키프레임 작업 하나가 끝났을 때(보냈거나 건너뛰었을 때). 넣을 때 +1 한 것을 여기서 꼭 -1 한다 —
+    /// 세대가 바뀌어 건너뛴 작업도 sendQueue 에서 이 블록은 돈다.
+    private func keyframeLeft() {
+        sendLock.lock(); keyframesInFlight = max(0, keyframesInFlight - 1); sendLock.unlock()
+    }
+
     /// 보낸 만큼 대기 바이트를 줄인다.
     private func consumed(_ n: Int) {
         sendLock.lock(); queuedBytes = max(0, queuedBytes - n); sendLock.unlock()
@@ -279,7 +289,7 @@ final class DeckServer {
     private func resetSendQueue() {
         sendLock.lock()
         sendGen &+= 1
-        policy = SendPolicy(videoLimitMs: opts.videoBacklogMs, audioLimitMs: opts.audioBacklogMs)
+        policy = SendPolicy(videoLimitMs: opts.videoBacklogMs, audioLimitMs: opts.audioBacklogMs, drainBps: burstBps)
         syntheticKeyPending = false
         sendLock.unlock()
     }
@@ -319,7 +329,7 @@ final class DeckServer {
         self.tag = Packet.tokenTag(token)
         self.udp = try UDPServer(bindHost: opts.bind, port: opts.port)
         self.encoder = H264Encoder(bitrate: opts.bitrate)
-        self.policy = SendPolicy(videoLimitMs: opts.videoBacklogMs, audioLimitMs: opts.audioBacklogMs)
+        self.policy = SendPolicy(videoLimitMs: opts.videoBacklogMs, audioLimitMs: opts.audioBacklogMs, drainBps: opts.burstBps > 0 ? opts.burstBps : opts.bitrate * 3)
         self.opus = opts.noAudio ? nil : OpusEncoder(kbps: opts.audioKbps)
         self.muter = MacOutputMuter(port: opts.port)
         muter.log = { log($0) }
@@ -890,7 +900,7 @@ final class DeckServer {
         // 송신 대기열이 소리 기준을 넘었으면 이 패킷은 버린다(영상보다 먼저 물러선다). 소리는 대기열을
         // 거치지 않고 바로 나가므로 늦어지지는 않지만, 밀린 링크에 바이트를 더 얹지 않으려고 둔다.
         sendLock.lock()
-        let audioOK = policy.audio(backlogMs: backlogLocked(Self.nowSec()))
+        let audioOK = policy.audio(backlogMs: backlogLocked(Self.nowSec()), keyframeInFlight: keyframesInFlight > 0)
         if !audioOK { droppedAudio += 1 }
         sendLock.unlock()
         guard audioOK else { return }
@@ -961,12 +971,12 @@ final class DeckServer {
         let now = Self.nowSec()
         sendLock.lock()
         let backlog = backlogLocked(now)
-        let admit = policy.video(keyFrame: isKeyframe, backlogMs: backlog)
+        let admit = policy.video(keyFrame: isKeyframe, backlogMs: backlog, bytes: annexB.count)
         var flushed = 0
         var logLine: String?
         if admit != .send {
             droppedFrames += 1
-            if backlog > policy.videoLimitMs {
+            if backlog > policy.effectiveVideoLimitMs {
                 // 기준을 넘었다 — 아직 시작하지 않은 작업도 전부 버린다. 그 프레임들은 frameId 를 받기 전이라
                 // 클라 쪽에서는 번호가 비지 않는다. 다음에 나가는 영상은 키프레임이다(SendPolicy).
                 flushed = waiting.count
@@ -974,18 +984,22 @@ final class DeckServer {
                 sendGen &+= 1
                 if now - lastDropLog > 5 {
                     lastDropLog = now
-                    logLine = "⏬ 송신 대기 \(Int(backlog))ms > \(Int(policy.videoLimitMs))ms — 대기 중이던 작업 \(flushed)개와 새 프레임을 버리고 키프레임을 기다린다"
+                    logLine = "⏬ 송신 대기 \(Int(backlog))ms > \(Int(policy.effectiveVideoLimitMs))ms — 대기 중이던 작업 \(flushed)개와 새 프레임을 버리고 키프레임을 기다린다"
                 }
             }
         }
         let job: (UInt64, UInt64)? = admit == .send ? enqueueLocked(bytes: annexB.count, now: now) : nil
+        if job != nil, isKeyframe { keyframesInFlight += 1 }
         sendLock.unlock()
 
         if let logLine { log(logLine) }
         if admit == .dropAndRequestKeyframe { requestKeyframe() }
         guard let (id, gen) = job else { return }
         sendQueue.async { [weak self] in
-            guard let self, self.beginJob(id: id, gen: gen, bytes: annexB.count) else { return }
+            guard let self else { return }
+            // 보냈든 건너뛰었든 이 키프레임은 대기열을 떠난다 — 소리 기준 완화를 거둔다.
+            defer { if isKeyframe { self.keyframeLeft() } }
+            guard self.beginJob(id: id, gen: gen, bytes: annexB.count) else { return }
             self.transmitVideo(annexB, isKeyframe: isKeyframe)
         }
     }
