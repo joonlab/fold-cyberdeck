@@ -1,6 +1,9 @@
 /// deckd 가 어느 주소에 소켓을 열지 정한다.
 ///
-/// 기본값은 Tailscale 주소(100.64.0.0/10)다. 찾지 못하면 127.0.0.1 로 연다.
+/// 기본값은 Tailscale 주소다. Tailscale 주소로 인정하는 것은 **utun 인터페이스에 붙은 100.64.0.0/10** 뿐이다.
+/// 같은 대역이라도 utun 이 아닌 인터페이스(휴대폰 핫스팟·통신사 CGNAT 가 en0 에 주는 주소 등)는
+/// Tailscale 이 아니므로 고르지 않는다. 그런 주소에 열면 핫스팟 망의 다른 기기가 평문 UDP 를 볼 수 있다.
+/// 찾지 못하면 127.0.0.1 로 연다.
 /// 모든 인터페이스(0.0.0.0)로 여는 것은 `--bind 0.0.0.0` 을 직접 준 경우뿐이고, 그때는 경고를 낸다.
 /// UDP 는 평문이라 0.0.0.0 으로 열면 같은 망의 누구나 패킷을 볼 수 있다(README «보안 모델»).
 public enum BindAddress {
@@ -33,10 +36,16 @@ public enum BindAddress {
         return v
     }
 
-    /// Tailscale 이 주는 CGNAT 대역 100.64.0.0/10 인가.
-    public static func isTailscale(_ ip: String) -> Bool {
+    /// CGNAT 대역 100.64.0.0/10 인가. Tailscale 도 이 대역을 쓰지만 통신사·핫스팟도 쓴다 —
+    /// 이것만으로 Tailscale 이라고 판단하지 않는다([isTailscale(_:)] 를 쓴다).
+    public static func isCGNAT(_ ip: String) -> Bool {
         guard let v = parseIPv4(ip) else { return false }
         return v & 0xFFC0_0000 == 0x6440_0000
+    }
+
+    /// Tailscale 주소로 인정하는가: utun 인터페이스이고 주소가 100.64.0.0/10.
+    public static func isTailscale(_ i: Interface) -> Bool {
+        i.name.hasPrefix("utun") && isCGNAT(i.ipv4)
     }
 
     /// - Parameters:
@@ -53,14 +62,19 @@ public enum BindAddress {
             }
             return Decision(address: e, source: .explicit, warnings: [])
         }
-        // utun 계열에 붙은 100.64/10 을 먼저 고르고, 없으면 이름과 상관없이 그 대역의 첫 주소.
-        let ts = interfaces.filter { isTailscale($0.ipv4) }
-        if let pick = ts.first(where: { $0.name.hasPrefix("utun") }) ?? ts.first {
+        // utun 에 붙은 100.64/10 만 Tailscale 로 본다. 다른 인터페이스의 같은 대역은 고르지 않는다.
+        if let pick = interfaces.first(where: isTailscale) {
             return Decision(address: pick.ipv4, source: .tailscale, warnings: [])
         }
-        return Decision(address: loopback, source: .loopbackFallback, warnings: [
-            "⚠️ Tailscale 주소(100.64.0.0/10)를 찾지 못해 127.0.0.1 로 연다 — 이 맥 밖에서는 접속할 수 없다.",
+        var warnings = [
+            "⚠️ Tailscale 주소(utun 의 100.64.0.0/10)를 찾지 못해 127.0.0.1 로 연다 — 이 맥 밖에서는 접속할 수 없다.",
             "   Tailscale 을 켠 뒤 다시 띄우거나, 주소를 --bind <ip> 로 직접 준다.",
-        ])
+        ]
+        let others = interfaces.filter { isCGNAT($0.ipv4) }
+        if !others.isEmpty {
+            let list = others.map { "\($0.name) \($0.ipv4)" }.joined(separator: ", ")
+            warnings.append("   100.64.0.0/10 주소가 있지만 utun 이 아니라 Tailscale 로 보지 않았다: \(list)")
+        }
+        return Decision(address: loopback, source: .loopbackFallback, warnings: warnings)
     }
 }

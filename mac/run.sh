@@ -48,10 +48,13 @@ sign_bin() {
   fi
 }
 
+# Tailscale 주소 = utun 인터페이스에 붙은 100.64.0.0/10 (BindAddress.swift 와 같은 기준).
+# 휴대폰 핫스팟·통신사 CGNAT 는 en0 에 같은 대역 주소를 주므로 인터페이스 이름까지 본다.
 ts_addr() {
-  ifconfig 2>/dev/null \
-    | grep -oE 'inet 100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\.[0-9.]+' \
-    | awk '{print $2}' | head -1
+  ifconfig 2>/dev/null | awk '
+    /^[^ \t]/ { ifc = $1; sub(/:$/, "", ifc) }
+    ifc ~ /^utun/ && $1 == "inet" && $2 ~ /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+$/ { print $2; exit }
+  '
 }
 
 case "${1:-run}" in

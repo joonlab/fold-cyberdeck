@@ -93,7 +93,7 @@ func parseArgs() -> Options {
             deckd — 폴드8 사이버덱 맥 서버
 
             사용법: deckd [옵션]
-              --bind <ip>        바인딩 주소 (기본: Tailscale 주소 100.64.0.0/10, 없으면 127.0.0.1)
+              --bind <ip>        바인딩 주소 (기본: utun 인터페이스의 Tailscale 주소 100.64.0.0/10, 없으면 127.0.0.1)
                                  0.0.0.0 을 주면 모든 인터페이스에서 받는다 — 경고를 찍는다
               --port <n>         UDP 포트 (기본 8790)
               --token <str>      공유 토큰. 없으면 ~/.config/deckd/token 을 읽고, 그것도 없으면 생성한다
