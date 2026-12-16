@@ -43,6 +43,9 @@ struct Options {
     var showsCursor = true
     var maxWidth = 2048
     var autoResize = false
+    /// 활성 디스플레이가 0개일 때(덮개 닫힘·모니터 없음) 가상 화면을 만들어 그걸 캡처한다.
+    /// 화면이 하나라도 있으면 아무것도 하지 않는다. 상시 서버로 쓰는 맥(덮개를 닫아 두는 맥)에 준다.
+    var headlessDisplay = false
     var deckPoints = 840
     var verbose = false
     /// 소리 송출을 아예 끈다(WELCOME 의 audioCaps = 0). 클라가 모드 1·2 를 골라도 0 으로 남는다.
@@ -77,6 +80,7 @@ func parseArgs() -> Options {
         case "--dry-input": o.dryInput = true
         case "--no-cursor": o.showsCursor = false
         case "--autoresize": o.autoResize = true
+        case "--headless-display": o.headlessDisplay = true
         case "--deck-points": o.deckPoints = Int(it.next() ?? "") ?? o.deckPoints
         case "--no-audio": o.noAudio = true
         case "--audio-kbps": o.audioKbps = max(16, min(256, Int(it.next() ?? "") ?? o.audioKbps))
@@ -102,6 +106,8 @@ func parseArgs() -> Options {
               --max-width <px>   스트림 가로 상한 (기본 2048)
               --autoresize       대상 디스플레이를 폰 비율 + 작은 포인트의 HiDPI 모드로 바꾼다
                                  (가상 디스플레이 전용. 맥 본 화면에 쓰면 그 화면도 같이 바뀐다)
+              --headless-display 켜진 화면이 하나도 없을 때(덮개 닫힘·모니터 없음)만 1512x982pt 가상 화면을
+                                 만들어 캡처한다. 세션이 끝나면 걷는다. 실제 화면이 있으면 아무것도 안 한다
               --deck-points <n>  --autoresize 가 노릴 «포인트 가로폭». 작을수록 폰에서 글자가 크다
                                  (기본 840 — DeskPad 에서 실제로 쓸 수 있는 16:10 HiDPI 중 최소. 폰 글자가
                                  14" 맥북에서 보던 것과 거의 같은 물리 크기가 된다)
@@ -181,6 +187,8 @@ final class DeckServer {
     /// 폰이 고른 디스플레이. nil 이면 [pickDisplay] 의 기본(CLI `--display` → 주 화면).
     /// 🚨 이 값은 **캡처 대상**만 정한다. 모드 변경(`fitDisplay`)에는 절대 쓰지 않는다.
     private var selectedDisplay: CGDirectDisplayID?
+    /// --headless-display 로 만든 가상 화면. 세션 동안만 쥔다.
+    private var headless: HeadlessDisplay?
     /// 마지막으로 조회한 디스플레이 목록 — DISPLAYS 재전송용(UDP 라 한 번 보낸 것이 유실될 수 있다).
     private var lastDisplays: [ScreenCapture.DisplayInfo] = []
     /// 꽂고 뽑기 감지용. `CGGetActiveDisplayList` 는 동기·저렴해서 1초마다 봐도 된다.
@@ -597,10 +605,26 @@ final class DeckServer {
                     log("   (목록은 --list-displays)")
                 }
             }
-            let displays = try await ScreenCapture.listDisplays()
+            var displays = try await ScreenCapture.listDisplays()
+            if displays.isEmpty, opts.headlessDisplay, headless == nil,
+               let h = HeadlessDisplay.createIfNoDisplay(points: CGSize(width: 1512, height: 982)) {
+                headless = h
+                if await h.waitUntilActive() {
+                    h.applyHiDPI(points: CGSize(width: 1512, height: 982))
+                    // SCShareableContent 는 CG 목록보다 늦게 따라올 수 있다 — 잠깐 다시 묻는다.
+                    for _ in 0..<20 where displays.isEmpty {
+                        displays = try await ScreenCapture.listDisplays()
+                        if displays.isEmpty { try? await Task.sleep(nanoseconds: 100_000_000) }
+                    }
+                } else {
+                    log("⚠️ 가상 화면이 활성 목록에 나타나지 않았다")
+                }
+            }
             lastDisplays = displays
             guard let target = pickDisplay(displays) else {
-                log("❌ 캡처할 디스플레이가 없다"); return
+                log(opts.headlessDisplay ? "❌ 캡처할 디스플레이가 없다(가상 화면도 실패)"
+                                         : "❌ 캡처할 디스플레이가 없다 — 덮개가 닫혀 있으면 --headless-display 를 준다")
+                return
             }
             let dispSize = CGSize(width: target.width, height: target.height)
             streamSize = computeStreamSize(display: dispSize, backingScale: target.backingScale)
@@ -647,6 +671,11 @@ final class DeckServer {
         await capture.stop()
         encoder.stop()
         if wasCapturing { log("⏹  캡처 정지 — \(reason)") }
+        if let h = headless {
+            headless = nil
+            selectedDisplay = nil
+            log("🖥  가상 화면 \(h.id) 걷음")
+        }
     }
 
     private func reconfigure() async {
@@ -735,6 +764,15 @@ final class DeckServer {
         guard streaming, let displays = try? await ScreenCapture.listDisplays() else { return }
         lastDisplays = displays
         log("🔌 디스플레이 구성 변경 — \(displays.map { $0.name }.joined(separator: ", "))")
+        // 덮개를 열었거나 모니터를 꽂았다 — 가상 화면은 더 필요 없다. 걷고 실제 화면으로 옮긴다.
+        if let h = headless, displays.contains(where: { $0.id != h.id }) {
+            headless = nil
+            selectedDisplay = nil
+            log("🖥  실제 화면이 돌아왔다 — 가상 화면 \(h.id) 걷고 실제 화면으로 옮긴다")
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            await startStreaming(force: true)
+            return
+        }
         if !displays.contains(where: { $0.id == capture.displayID }) {
             log("   보던 화면이 사라졌다 — 기본 화면으로 돌아간다")
             selectedDisplay = nil

@@ -210,6 +210,8 @@ ad-hoc 서명이면 **배포할 때마다 이 작업이 필요하다** — 그�
 --max-width <px>   스트림 가로 상한 (기본 2048)
 --autoresize       대상 디스플레이를 «폰 비율 + 작은 포인트» HiDPI 모드로 바꾼다 (가상 화면 전용)
 --deck-points <n>  --autoresize 가 노릴 포인트 가로폭 (기본 840). 작을수록 폰에서 글자가 크다
+--headless-display 켜진 화면이 하나도 없을 때(덮개 닫힘·모니터 없음)만 1512x982pt 가상 화면을 만들어
+                   캡처한다. 세션이 끝나면 걷는다. 실제 화면이 있으면 아무것도 안 한다 (아래 절 참고)
 --no-cursor        맥 커서를 화면에 그리지 않는다
 --list-displays    디스플레이 목록
 --print-protocol-golden  DISPLAYS 골든 바이트열 (run.sh golden 이 폰 쪽과 대조)
@@ -396,6 +398,23 @@ open -a DeskPad                       # 가상 디스플레이 생성 (창을 �
 `CGDisplayCopyAllDisplayModes` 목록에는 800x500·720x450 같은 더 작은 HiDPI 모드가 버젓이 들어 있지만
 대부분 **usable=false** 이고, 그걸 지정하면 `CGCompleteDisplayConfiguration` 이
 **1001(illegalArgument)** 로 **조용히** 거부한다. 실측: HiDPI 26개 중 쓸 수 있는 16:10 은 840x525 이 최소.
+
+## 덮개를 닫은 맥에서 쓰기 (`--headless-display`)
+
+맥북 덮개를 닫고 외장 모니터도 없으면 켜진 디스플레이가 0개가 됩니다. ScreenCaptureKit 이 빈 목록을 돌려주고
+deckd 는 `❌ 캡처할 디스플레이가 없다` 만 반복합니다. 폰은 접속은 되지만 화면을 받지 못합니다.
+(실측: 덮개를 닫은 지 약 40분 뒤부터 실패. `CGGetActiveDisplayList` 는 빈 목록, 온라인 목록에는 본 화면 하나)
+
+- `--headless-display` 를 주면 **켜진 화면이 0개일 때만** `CGVirtualDisplay`(비공개 API, DeskPad·BetterDisplay 가
+  쓰는 것과 같은 클래스)로 1512x982pt HiDPI 가상 화면을 만들어 캡처합니다. 실제 화면이 하나라도 있으면 아무것도 하지 않습니다.
+- 세션이 끝나거나(BYE·10초 무응답) 덮개를 열거나 모니터를 꽂으면 가상 화면을 걷고 실제 화면으로 옮깁니다.
+  deckd 프로세스가 죽어도 WindowServer 가 가상 화면을 함께 걷으므로 남는 설정이 없습니다.
+- 가상 화면은 HiDPI(2배) 모드로 맞춥니다. 모드를 바꾸는 대상은 deckd 가 만든 가상 화면 하나뿐입니다.
+- 상시 서버로 쓰는 맥이면 띄우는 인자에 이 옵션을 넣어 둡니다. 화면이 있을 때는 동작하지 않으므로 늘 켜 둬도 됩니다.
+- 덮개를 닫은 맥이 실제로 잠들면 네트워크가 끊겨 이 기능과 상관없이 접속할 수 없습니다.
+  잠자기 방지 단언이 있는지는 `pmset -g assertions` 로 확인합니다.
+- 비공개 API 선언은 `Sources/CGVirtualDisplayPrivate/` 모듈에 따로 두었습니다. macOS 가 이 클래스를 바꾸면
+  가상 화면 만들기가 실패하고 로그에 `❌ 가상 화면을 만들지 못했다` 가 찍힙니다. 이때도 다른 기능은 그대로 동작합니다.
 
 ## 🚨 키프레임을 버스트로 쏟으면 «연결은 되는데 화면만 검다»
 

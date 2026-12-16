@@ -11,9 +11,14 @@ let package = Package(
             name: "DeckCore",
             path: "Sources/DeckCore"
         ),
+        // CGVirtualDisplay 비공개 API 선언만 담은 모듈(--headless-display 용).
+        .target(
+            name: "CGVirtualDisplayPrivate",
+            path: "Sources/CGVirtualDisplayPrivate"
+        ),
         .executableTarget(
             name: "deckd",
-            dependencies: ["DeckCore"],
+            dependencies: ["DeckCore", "CGVirtualDisplayPrivate"],
             path: "Sources/deckd"
         ),
         .testTarget(
