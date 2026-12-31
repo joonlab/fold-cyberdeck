@@ -163,7 +163,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = showsCursor           // 참고한 원격 앱처럼 맥 커서가 화면에 같이 보여야 한다
-        cfg.queueDepth = 5
+        cfg.queueDepth = 8   // 보류·마지막 화면으로 두 장을 쥐고 있는다
         applyAudio(cfg)
         cfg.scalesToFit = true
         cfg.colorSpaceName = CGColorSpace.sRGB
@@ -188,7 +188,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = showsCursor
-        cfg.queueDepth = 5
+        cfg.queueDepth = 8   // 보류·마지막 화면으로 두 장을 쥐고 있는다
         cfg.scalesToFit = true
         cfg.colorSpaceName = CGColorSpace.sRGB
         if let r = sourceRect { cfg.sourceRect = r }

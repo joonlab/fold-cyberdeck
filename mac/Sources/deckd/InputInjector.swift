@@ -20,7 +20,9 @@ final class InputInjector {
     /// 마우스 상대이동 누적 위치. 트랙볼은 델타만 보내므로 서버가 커서 위치를 들고 있어야 한다.
     private var cursor: CGPoint
 
-    init(displayBounds: CGRect, streamSize: CGSize) {
+    init(displayBounds: CGRect, streamSize: CGSize, target: InputTarget) {
+        self.target = target
+        defer { target.poke = { [weak self] in self?.clearStickyFlags(tag: InputTarget.pokeTag) } }
         src = CGEventSource(stateID: .hidSystemState)
         // 가속 곡선이 이중으로 먹지 않도록 주입 이벤트는 시스템 마우스 상태와 분리한다.
         src?.setLocalEventsFilterDuringSuppressionState(
@@ -85,23 +87,30 @@ final class InputInjector {
     /// 즉 macOS 에서는 **우클릭**이 된다 — 「탭했는데 우클릭이 된다」의 정체였다(2026-09-22 실측:
     /// `^Fn→` 한 번에 소스 상태가 0x20840000 으로 고착).
     /// 모디파이어 키 하나를 flags=0 으로 «떼면» 상태 전체가 지워진다(실측).
-    private func clearStickyFlags() {
+    private func clearStickyFlags(tag: Int64 = 0) {
         guard let e = CGEvent(keyboardEventSource: src, virtualKey: 0x3B /* kVK_Control */, keyDown: false)
         else { return }
         e.flags = []
+        if tag != 0 { e.setIntegerValueField(.eventSourceUserData, value: tag) }
         e.post(tap: .cghidEventTap)
     }
+
+    /// 앞에 있는 앱이 바뀐 입력기를 알아챌 틈. 입력 큐만 쉬므로 그사이 친 키는 순서대로 기다린다.
+    private func settle() { nativeAt = -1e9; if !Thread.isMainThread { usleep(40_000) } }
+
+    /// 전환이 «끝난 뒤에» 다음 키를 본다. 비동기로 두면 바로 이어 친 첫 글자가 바뀌기 전 언어로 들어간다.
+    private func onMain(_ f: () -> Void) { Thread.isMainThread ? f() : DispatchQueue.main.sync(execute: f) }
 
     private func key(_ code: UInt16, down: Bool, flags: UInt32) {
         // 입력 소스 전환은 키로 주입하지 않고 직접 바꾼다(InputSources 참조). 누를 때 한 번만.
         let mods = flags & 0x001E_0000   // ⇧^⌥⌘ (fn·숫자패드 제외)
         if code == 0x31 && mods == 0x0004_0000 {           // ^Space
-            if down { DispatchQueue.main.async { log("🌐 입력 소스 → \(InputSources.cycle())"); KoreanInputState.refresh() } }
+            if down { onMain { log("🌐 입력 소스 → \(InputSources.cycle())"); KoreanInputState.refresh() }; settle() }
             return
         }
         if code == 0x39 {                                   // CapsLock = 한/영
             if down { endComposing() }
-            if down { DispatchQueue.main.async { log("🌐 한/영 → \(InputSources.toggleKorean())"); KoreanInputState.refresh() } }
+            if down { onMain { log("🌐 한/영 → \(InputSources.toggleKorean())"); KoreanInputState.refresh() }; settle() }
             return
         }
         if Self.modifierFlag[code] == nil, composeHangul(code, down: down, flags: flags) { return }
@@ -126,8 +135,11 @@ final class InputInjector {
     // MARK: - 한글 조합 (HangulComposer 참조)
 
     private let hangul = HangulComposer()
+    private let target: InputTarget
     /// 화면에 «조합 중»으로 넣어 둔 글자 수(0/1) — 바뀌면 이만큼 지우고 다시 넣는다
     private var shownComposing = 0
+    /// 맥 입력기에 넘긴 마지막 자모의 시각
+    private var nativeAt = -1e9
     /// 조합기가 먹은 키 — 떼기(keyUp)도 먹는다
     private var composedKeys = Set<UInt16>()
 
@@ -137,6 +149,13 @@ final class InputInjector {
         let cmdish = flags & 0x001C_0000 != 0           // ^⌥⌘
         if KoreanInputState.isKorean, !cmdish,
            let j = HangulComposer.jamo(forKeyCode: code, shift: flags & 0x0002_0000 != 0) {
+            // 터미널이 아니면 원래 키를 그대로 넣는다 — 맥 입력기가 조합한다(InputTarget 참조).
+            // 한 낱말을 치는 동안은 방식을 바꾸지 않는다: 맥 입력기에 조합 중인 글자가 남아 있을 수 있다.
+            let now = CFAbsoluteTimeGetCurrent()
+            if !hangul.hasComposing {
+                // 모디파이어를 쥔 채(⇧ 포함)로는 확인용 Control 떼기를 넣지 않는다
+                if now - nativeAt < 3 || target.mode(canPoke: heldMods == 0) == .native { nativeAt = now; return false }
+            }
             let out = hangul.input(j)
             replaceShown(with: out + hangul.composing)
             shownComposing = hangul.composing.count
@@ -152,6 +171,9 @@ final class InputInjector {
         }
         // 그 밖의 키(스페이스·엔터·방향키·단축키…) — 조합 중인 글자는 이미 앱에 들어가 있으니 놓기만 한다
         endComposing()
+        nativeAt = -1e9
+        // Return·Tab·Esc·단축키는 포커스를 옮길 수 있다
+        if cmdish || [0x24, 0x30, 0x35, 0x4C].contains(code) { target.invalidate() }
         return false
     }
 
@@ -313,6 +335,9 @@ final class InputInjector {
 
     /// `flags` 는 디코더가 이미 ⇧^⌥⌘ 로 걸러 준 값이다([InputEvent.clickModifierMask]).
     func mouseDown(_ button: UInt8, flags: UInt32 = 0) {
+        lock.lock(); let at = cursor; lock.unlock()
+        target.clicked(at: at)
+        nativeAt = -1e9
         endComposing()                 // 클릭하면 커서가 옮겨 간다 — 조합을 이어 붙이면 엉뚱한 글자를 지운다
         lock.lock(); let p = cursor; lock.unlock()
         CGWarpMouseCursorPosition(p)   // 눌리는 지점을 확실히 맞춘다(이벤트는 커서를 안 옮긴다)
@@ -335,6 +360,7 @@ final class InputInjector {
     }
 
     func mouseUp(_ button: UInt8) {
+        guard pressed == Int(button) else { return }   // 이미 놓았다(PING 대조가 먼저 놓은 뒤 재전송된 떼기 등)
         lock.lock(); let p = cursor; lock.unlock()
         CGWarpMouseCursorPosition(p)
         pressed = -1
@@ -350,6 +376,51 @@ final class InputInjector {
         e.setIntegerValueField(.mouseEventClickState, value: clickCount)
         e.post(tap: .cghidEventTap)
         if !f.isEmpty { clearStickyFlags() }   // keyUp 과 같은 이유 — 다음 이벤트가 물려받지 않게
+    }
+
+    /// 끝나지 않은 제스처(종류별 마지막 이벤트). 끝을 못 받으면 미션 컨트롤이 반쯤 열린 채 멈추고 앱은 «확대 중»으로 남는다.
+    private var openGestures: [String: (RawGesture, Double)] = [:]
+    /// 끝 신호를 한 번 더 보낼 예약. 새 쓸기가 시작되면 지운다. 입력 큐에서만 쓴다.
+    private var dockEndAgain: (RawGesture, Double)?
+
+    func raw(_ g: RawGesture) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if g.type == 30 { target.invalidate(); endComposing(); dockEndAgain = nil }
+        if g.type == 30, g.phase != RawGesture.began, openGestures["30/23"] == nil, g.phase != RawGesture.cancelled {
+            // 시작 신호 없이 온 쓸기(위로 쓸기에서 실측) — Dock 이 새 쓸기로 알아듣게 시작을 먼저 넣는다
+            var b = g; b.fields[132] = 1; b.fields[134] = 1; b.fields[129] = nil; b.fields[130] = nil
+            b.events(source: src).forEach { $0.post(tap: .cgSessionEventTap) }
+        }
+        g.events(source: src).forEach { $0.post(tap: .cgSessionEventTap) }
+        if g.flags & 0x001E_0000 != 0, heldMods == 0 { clearStickyFlags() }
+        let key = "\(g.type)/\(Int(g.fields[110] ?? 0))"
+        switch g.phase {
+        case 1, 2: openGestures[key] = (g, now)
+        case RawGesture.ended, RawGesture.cancelled:
+            openGestures[key] = nil
+            if g.type == 30 { dockEndAgain = (g, now + 0.2) }   // Dock 이 바쁘면 끝 신호를 놓친다
+        default: break
+        }
+    }
+    /// 0.1초마다(입력 큐). 이어지던 제스처가 끊기면 취소한다. 손가락을 멈추고 있으면 이벤트가 안 올 수 있어 넉넉히 기다린다.
+    func gestureTick() {
+        let now = CFAbsoluteTimeGetCurrent()
+        if let (g, at) = dockEndAgain, now >= at { dockEndAgain = nil; g.events(source: src).forEach { $0.post(tap: .cgSessionEventTap) } }
+        for (_, (g, at)) in openGestures where now - at > 5 { cancel(g) }
+    }
+    private func cancel(_ last: RawGesture) {
+        var g = last
+        if g.type == 22 { g.fields = [88: 1, 99: Double(RawGesture.cancelled)] }
+        else {
+            g.fields[132] = Double(RawGesture.cancelled)
+            if g.type == 30 { g.fields[134] = Double(RawGesture.cancelled) } else { g.fields[113] = nil; g.fields[114] = nil }
+        }
+        raw(g)
+    }
+    /// 접속이 끊기거나 주인이 바뀔 때
+    func cancelGestures() {
+        for (g, _) in openGestures.values { cancel(g) }
+        if let (g, _) = dockEndAgain { dockEndAgain = nil; g.events(source: src).forEach { $0.post(tap: .cgSessionEventTap) } }
     }
 
     func scroll(dy: Int16, dx: Int16) {

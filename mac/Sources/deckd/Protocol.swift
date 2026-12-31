@@ -32,9 +32,15 @@ enum PacketType: UInt8 {
     case bye             = 0x03  // 양방향: 정상 종료
     case video           = 0x10  // 서버 → 클라: H.264 Annex-B 조각
     case input           = 0x20  // 클라 → 서버: 입력 이벤트 묶음
+    /// 클라 → 서버: 순서 번호가 붙은 입력(키·클릭). 잃으면 클라가 다시 보낸다. [ReliableInput]
+    /// WELCOME 꼬리의 serverCaps bit0 을 본 클라만 쓴다. 폴드8 은 지금처럼 INPUT 을 쓴다.
+    case inputReliable   = 0x21
+    case inputAck        = 0x22
     case ping            = 0x30  // 클라 → 서버
     case pong            = 0x31  // 서버 → 클라 (ping 본문 그대로 반향)
     case stats           = 0x40  // 서버 → 클라: 텔레메트리
+    /// 클라 → 서버(250ms): 왕복 지연 증가분·유실률. HELLO 에서 REPORT 를 약속한 클라만. [ViewerCaps]
+    case report          = 0x41
     case keyframeRequest = 0x50  // 클라 → 서버: 키프레임 재요청
     /// 클라 → 서버: **그 프레임의 «없는 조각 번호만»** 다시 달라.
     ///   본문: frameId(4) count(2) idx(2)×count
@@ -53,6 +59,11 @@ enum PacketType: UInt8 {
     /// 🚨 **캡처 대상만** 바꾼다. 해상도·배치·주 화면은 절대 건드리지 않는다 —
     ///    `--autoresize` 가 «알아서 고른 화면»의 해상도를 바꿔 실제 외장 모니터를 망친 사고가 있었다(2026-09-22).
     case selectDisplay   = 0x63
+    /// 서버 → 클라: 커서 모양. HELLO 에서 커서를 직접 그리겠다고 한 클라에게만. [CursorWatcher]
+    case cursor          = 0x64
+    /// 클라 → 서버: 화면 목록만 알려 달라(본문 없음). 세션을 갖지 않은 쪽도 물을 수 있고, 답(DISPLAYS)은 물은 쪽에만 간다.
+    /// 메뉴바가 ssh 없이 모니터 목록을 보려고 쓴다. 세션 주인은 바뀌지 않는다.
+    case displaysQuery   = 0x65
     /// 클라 → 서버: 소리를 어디서 낼지. 본문: u8 mode (0 맥에서 · 1 이 기기로(맥 음소거) · 2 둘 다). [AudioMode] 참조.
     /// 옛 deckd 는 이 타입을 모른다 → `Packet.parse` 가 nil → **조용히 버린다**(영향 없음).
     case audioMode       = 0x70
@@ -267,6 +278,12 @@ enum InputKind: UInt8 {
     /// 그래서 옛 deckd 는 이걸 모르는 종류로 보고 배치를 통째로 버린다(엉뚱하게 파싱해 헛클릭하지 않는다).
     case mouseDownMods = 9  // u8 button, u32 flags
     case mouseUpMods   = 10 // u8 button, u32 flags
+    /// 트랙패드 이벤트 원본 필드. WELCOME serverCaps bit1 을 본 클라만 보낸다. [RawGesture]
+    case raw           = 11
+    /// 폰 트랙패드에 닿아 있는 손가락 수와 첫 손가락 위치(왼쪽 위 원점, 0...65535), 패드 가로/세로 비×1000.
+    /// 맥의 트랙패드 조작판 앱에 그대로 넘긴다. 폰은 이 종류를 **따로 떼어 낸 배치**로만 보낸다
+    /// (옛 deckd 는 모르는 종류가 든 배치를 통째로 버리므로 다른 입력과 섞으면 안 된다).
+    case touch         = 12 // u8 count, u16 x, u16 y, u16 aspect
 }
 
 /// INPUT 배치를 푼 결과. 주입(`handleInput`)과 `--dry-input`·`--decode-input` 이 **같은 디코더**를 쓴다.
@@ -274,7 +291,8 @@ enum InputEvent: Equatable {
     case keyDown(UInt16, UInt32), keyUp(UInt16, UInt32)
     case moveRel(Int16, Int16), moveAbs(UInt16, UInt16)
     case mouseDown(UInt8, UInt32), mouseUp(UInt8, UInt32)
-    case scroll(Int16, Int16), text(String)
+    case scroll(Int16, Int16), text(String), raw(RawGesture)
+    case touch(UInt8, UInt16, UInt16, UInt16)
 
     /// 클릭에 실을 수 있는 비트는 **⇧ ^ ⌥ ⌘ 넷뿐**이다. Fn·CapsLock·장치 비트는 버린다.
     static let clickModifierMask: UInt32 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000
@@ -298,6 +316,10 @@ enum InputEvent: Equatable {
             case .mouseUpMods:
                 guard let b = r.u8(), let f = r.u32() else { return nil }; out.append(.mouseUp(b, f & clickModifierMask))
             case .scroll:       guard let y = r.i16(), let x = r.i16() else { return nil }; out.append(.scroll(y, x))
+            case .raw:         guard let g = RawGesture.decode(&r) else { return nil }; out.append(.raw(g))
+            case .touch:
+                guard let n = r.u8(), let x = r.u16(), let y = r.u16(), let a = r.u16() else { return nil }
+                out.append(.touch(n, x, y, a))
             case .text:
                 guard let n = r.u16(), let b = r.take(Int(n)), let s = String(data: b, encoding: .utf8) else { return nil }
                 out.append(.text(s))
@@ -326,6 +348,8 @@ enum InputEvent: Equatable {
         case .mouseUp(let b, let f):   return "btn↑\(b)\(Self.modsLabel(f))"
         case .scroll(let y, let x):  return "scroll(\(y),\(x))"
         case .text(let s):           return "text(\(s))"
+        case .touch(let n, let x, let y, _): return "touch\(n)(\(x),\(y))"
+        case .raw(let g):            return "raw\(g.type)/\(Int(g.fields[110] ?? 0)) 위상\(g.type == 22 ? Int(g.fields[99] ?? 0) : g.phase)"
         }
     }
 }

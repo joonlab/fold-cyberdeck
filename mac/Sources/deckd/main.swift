@@ -66,6 +66,7 @@ struct Options {
     var videoBacklogMs = 300.0
     /// 송신 대기열이 이 시간(ms)을 넘으면 소리 패킷을 버린다.
     var audioBacklogMs = 200.0
+    var selfTest = false
 }
 
 func parseArgs() -> Options {
@@ -75,6 +76,7 @@ func parseArgs() -> Options {
         switch a {
         case "--bind":      o.bindExplicit = it.next()
         case "--port":      o.port = UInt16(it.next() ?? "") ?? o.port
+        case "--selftest":  o.selfTest = true
         case "--token":     o.token = it.next() ?? ""
         case "--fps":       o.fps = Int(it.next() ?? "") ?? o.fps
         case "--bitrate":   o.bitrate = Int(it.next() ?? "") ?? o.bitrate
@@ -195,8 +197,45 @@ final class DeckServer {
     let tag: Data
     let udp: UDPServer
     let capture = ScreenCapture()
-    let encoder: H264Encoder
+    let encoder: VideoEncoder
+    /// 지금 세션 주인이 HELLO 로 알린 능력. 옛 클라면 전부 꺼짐 = 예전과 같은 동작.
+    private var caps = ViewerCaps()
+    private let rateLock = NSLock()
+    private var rate: RateController
+    private let cursorWatcher = CursorWatcher()
+    private var cursorTimer: Timer?
+    /// 커서를 영상에 그릴까. 클라가 직접 그리면 뺀다.
+    private var drawCursor: Bool { opts.showsCursor && !cursorReady }
+    private var cursorReady = false
+    /// 지금 스트림에 «실제로 적용된» 능력·뷰포트. 시작하는 사이에 다른 클라가 HELLO 하면 caps 와 달라진다.
+    private var appliedCaps = ViewerCaps()
+    private var appliedViewport = CGSize.zero
+    private let startGate = NSLock()
+    private var starting = false, startAgain = false, startAgainForce = false
+    /// WELCOME 을 보낸 뒤에만 영상을 낸다. 그 전 프레임은 held 로 들고 있는다.
+    private var ready = false
+    /// 마지막으로 인코딩한 화면. 화면이 멈춰 있으면 새 프레임이 안 오므로, 키프레임 요청이 오면 이것을 다시 인코딩한다.
+    private var lastShown: (CVPixelBuffer, CMTime)?
+    /// 밀려서 건너뛴 마지막 프레임. 화면이 그대로 멈추면 이게 «최종 모습»이라 반드시 나중에 보낸다.
+    private var held: (CVPixelBuffer, CMTime)?
+    private let heldLock = NSLock()
+    private var heldTimer: DispatchSourceTimer?
+    private var gestureTimer: DispatchSourceTimer?
+    private var lastAccepted = CFAbsoluteTimeGetCurrent()
+    private var skipped = 0
+    /// 입력 큐에서만 쓴다(만들고 없애는 것도 그 큐에서).
     var injector: InputInjector?
+    /// 입력은 받은 순서대로 여기서만 주입한다. 수신 스레드에서 하면 포커스 조회·언어 전환 동안 PING·재전송이 멈춘다.
+    private let inputQueue = DispatchQueue(label: "deck.input", qos: .userInteractive)
+    private let inputTarget = InputTarget()
+    private var reliable = ReliableInput()      // 수신 스레드에서만
+    /// 주입할 준비가 됐나. 아니면 INPUT_R 을 받지도 확인하지도 않는다 — 클라가 들고 있다가 다시 보낸다.
+    private var inputReady: Bool { readyLock.lock(); defer { readyLock.unlock() }; return _inputReady }
+    private var _inputReady = false
+    private let readyLock = NSLock()
+    private func setInputReady(_ on: Bool) { readyLock.lock(); _inputReady = on; readyLock.unlock() }
+    /// 이번 접속이 INPUT_R 을 쓴다 — 떼기도 재전송되므로 PING 버튼 대조를 하지 않는다.
+    private var peerReliable = false
 
     private var frameId: UInt32 = 0
     private var streamSize = CGSize(width: 1280, height: 800)
@@ -234,6 +273,10 @@ final class DeckServer {
     ///    그 번호로 NACK 이 올 일은 없다(frameId 도 실제로 보낼 때 매긴다).
     private var recentFrames: [(fid: UInt32, packets: [Data], at: Date, bytes: Int)] = []
     private let recentFramesTTL: TimeInterval = 0.6
+    /// recentFrames·sendingFid·sentUpTo 를 지킨다(인코더 콜백이 쓰고 수신 스레드가 읽는다).
+    private let framesLock = NSLock()
+    /// 지금 내보내는 중인 프레임과, 어디까지 보냈나. 아직 안 보낸 조각의 NACK 은 유실이 아니다.
+    private var sendingFid: UInt32 = 0, sentUpTo = Int.max
     /// 총량 상한. 키프레임이 연달아 나오는 구간에서 메모리가 부는 것을 막는다.
     private let recentFramesMaxBytes = 4 << 20
 
@@ -243,7 +286,8 @@ final class DeckServer {
         return UInt32(max(0, min(50_000,
             Double(12 * Proto.maxDatagram * 8) / Double(max(1, burstBps)) * 1_000_000)))
     }
-    private var burstBps: Int { opts.burstBps > 0 ? opts.burstBps : opts.bitrate * 3 }
+    /// 버스트 상한. 비트레이트를 자동으로 내렸으면 그만큼 같이 내린다(8Mbps 아래로는 안 내린다).
+    private var burstBps: Int { opts.burstBps > 0 ? opts.burstBps : min(opts.bitrate * 3, max(currentBitrate * 3, 8_000_000)) }
 
     // MARK: 송신 대기열 (README «송신 대기열 제한»)
     //
@@ -272,6 +316,9 @@ final class DeckServer {
     private var keyframesInFlight = 0
 
     private static func nowSec() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
+
+    /// 아직 시작하지 않은 송신 작업 수. 밀리면 인코딩 전에 건너뛰려고 본다([offerLocked]).
+    private var pendingSendJobs: Int { sendLock.lock(); defer { sendLock.unlock() }; return waiting.count }
 
     /// sendLock 을 쥔 채로 부른다.
     private func backlogLocked(_ now: Double) -> Double {
@@ -321,6 +368,8 @@ final class DeckServer {
         sendLock.lock(); syntheticKeyPending = true; sendLock.unlock()
     }
 
+    private var currentBitrate: Int { rateLock.lock(); defer { rateLock.unlock() }; return rate.target }
+
     // MARK: 오디오 상태 (README «오디오»)
     /// 지금 적용된 소리 모드. 세션(스트리밍)이 끝나면 늘 .mac 으로 돌아간다.
     private var audioMode: AudioMode = .mac
@@ -349,7 +398,8 @@ final class DeckServer {
         self.opts = opts
         self.tag = Packet.tokenTag(token)
         self.udp = try UDPServer(bindHost: opts.bind, port: opts.port)
-        self.encoder = H264Encoder(bitrate: opts.bitrate)
+        self.encoder = VideoEncoder(bitrate: opts.bitrate)
+        self.rate = RateController(ceiling: opts.bitrate)
         self.policy = SendPolicy(videoLimitMs: opts.videoBacklogMs, audioLimitMs: opts.audioBacklogMs, drainBps: opts.burstBps > 0 ? opts.burstBps : opts.bitrate * 3)
         self.opus = opts.noAudio ? nil : OpusEncoder(kbps: opts.audioKbps)
         // 시험 모드에서는 가짜 음소거기다 — 상태만 바꾸고 로그를 남긴다(CoreAudio·복원 파일을 건드리지 않는다).
@@ -370,7 +420,7 @@ final class DeckServer {
 
         capture.onFrame = { [weak self] pb, pts in
             guard let self, self.udp.hasPeer else { return }
-            self.encoder.encode(pb, pts: pts)
+            self.offer(pb, pts)
         }
         capture.onStopped = { reason in
             log("⚠️ 캡처가 멈췄다: \(reason)")
@@ -382,10 +432,74 @@ final class DeckServer {
         opus?.onPacket = { [weak self] pkt, ts in self?.sendAudio(pkt, timestamp: ts) }
 
         startStatsTimer()
+        startHeldTimer()
+        startCursorTimer()
         if opts.testMode {
             log("🧪 시험 모드(DECKD_TEST_MODE=1) — 화면 캡처·맥 음소거·입력 주입 없음, 합성 프레임 키 \(opts.syntheticKB)KB · 델타 \(opts.syntheticDeltaKB)KB")
+        } else {
+            inputTarget.startWatchingKeyTarget()
         }
         log("🎛  deckd 대기 중 — \(opts.bind):\(opts.port) (UDP)")
+    }
+
+    /// 프레임을 인코더에 넣거나, 밀려 있으면 마지막 하나만 들고 기다린다.
+    private func offer(_ pb: CVPixelBuffer, _ pts: CMTime) {
+        rateLock.lock(); let congested = rate.congested; rateLock.unlock()
+        heldLock.lock(); defer { heldLock.unlock() }
+        offerLocked(pb, pts, congested)
+    }
+    /// heldLock 을 쥔 채로. 보류 프레임을 꺼내 넣는 쪽도 같은 락 안이라야 «옛 프레임이 새 프레임 뒤에» 나가지 않는다.
+    private func offerLocked(_ pb: CVPixelBuffer, _ pts: CMTime, _ congested: Bool) {
+        let now = CFAbsoluteTimeGetCurrent()
+        // 밀리지 않을 때: 인코더 대기 3장까지. 네트워크가 크게 밀렸을 때: 초당 약 8장으로 줄인다.
+        // 인코딩을 마친 프레임은 송신 대기열에서 기다리므로, 인코더 안과 대기열을 합쳐서 센다.
+        if !ready || encoder.backlog + pendingSendJobs >= 3 || (congested && now - lastAccepted < 0.125) {
+            if held != nil { skipped += 1 }
+            held = (pb, pts)
+            return
+        }
+        held = nil
+        lastShown = (pb, pts)
+        lastAccepted = now
+        encoder.encode(pb, pts: pts)
+    }
+
+    private func startHeldTimer() {
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "deck.held"))
+        t.schedule(deadline: .now() + 0.02, repeating: 0.02)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.rateLock.lock(); let congested = self.rate.congested; self.rateLock.unlock()
+            self.heldLock.lock(); defer { self.heldLock.unlock() }
+            guard self.streaming, self.ready else { return }
+            if let h = self.held { self.offerLocked(h.0, h.1, congested) }
+            else if self.encoder.wantsKeyframe, CFAbsoluteTimeGetCurrent() - self.lastAccepted > 0.1, let l = self.lastShown {
+                // 화면이 멈춰 있다 — 마지막 화면을 1ms 뒤 시각으로 다시 인코딩한다(시각은 늘 늘어나야 한다)
+                self.offerLocked(l.0, CMTimeAdd(l.1, CMTime(value: 1, timescale: 1000)), congested)
+            }
+        }
+        t.resume(); heldTimer = t
+        let g = DispatchSource.makeTimerSource(queue: inputQueue)
+        g.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        g.setEventHandler { [weak self] in self?.injector?.gestureTick() }
+        g.resume(); gestureTimer = g
+    }
+
+    /// 커서 모양을 30Hz 로 보고 바뀌면 보낸다. UDP 유실 대비로 2초마다 지금 모양을 다시 보낸다.
+    private func startCursorTimer() {
+        var tick = 0
+        let t = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            guard let self, self.streaming, self.caps.cursor else { return }
+            tick += 1
+            let changed = self.cursorWatcher.poll()
+            if changed || tick % 60 == 0 { self.sendCursor() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        cursorTimer = t
+    }
+    private func sendCursor() {
+        guard udp.hasPeer else { return }
+        for b in cursorWatcher.bodies { udp.send(Packet.frame(.cursor, tokenTag: tag, body: b)) }
     }
 
     private func startStatsTimer() {
@@ -449,8 +563,20 @@ final class DeckServer {
     /// 세션 주인(마지막 HELLO 를 보낸 쪽)만 조작·영상 요청을 할 수 있다.
     /// 다른 쪽은 PING 에 답(PONG)만 받는다 — 그래야 «서버는 살아 있는데 영상이 안 온다 = 다른 기기가 보는 중»을 안다.
     private func route(_ type: PacketType, _ data: Data, _ off: Int, _ from: sockaddr_in) {
+        if type == .displaysQuery {
+            // 시험 모드는 디스플레이를 보지 않는다(목록 조회가 화면 기록 권한 창을 띄울 수 있다).
+            if opts.testMode { return }
+            Task {
+                guard let list = try? await ScreenCapture.listDisplays() else { return }
+                self.udp.send(Packet.frame(.displays, tokenTag: self.tag, body: DisplayList.encode(self.displayEntries(list))), to: from)
+            }
+            return
+        }
         if type == .hello {
-            udp.adopt(from)
+            if udp.adopt(from) {
+                reliable.forget(); peerReliable = false
+                inputQueue.async { [self] in injector?.releaseOwnButton(); injector?.releaseHeldModifiers(); injector?.cancelGestures() }
+            }
         } else if !udp.touchIfPeer(from) {
             if type == .ping, let t = ByteReader(data, offset: off).u64Peek() {
                 // 9번째 바이트 = 지금 다른 주인이 보고 있나(1) / 아무도 없나(0). 폰은 앞 8바이트만 읽는다.
@@ -477,20 +603,44 @@ final class DeckServer {
             if audioMode != .mac { audioLeaseUntil = Date().addingTimeInterval(3) }
             _ = r.u16() // dpi (현재 미사용)
             let vp = CGSize(width: Int(vw), height: Int(vh))
+            let newCaps = ViewerCaps.decode(&r)
+            let sameCaps = newCaps == caps && newCaps == appliedCaps
+            caps = newCaps
+            if !sameCaps { resetRate() }
+            let capsChanged = streaming && newCaps != appliedCaps
             // HELLO 는 재전송된다(클라의 keepAlive 가 WELCOME 을 못 받으면 계속 보낸다).
             // 같은 뷰포트로 이미 스트리밍 중이면 WELCOME 만 다시 주고 캡처는 건드리지 않는다.
-            if streaming, vp == clientViewport {
+            if streaming, vp == clientViewport, sameCaps {
                 sendWelcome()
                 sendDisplays()
                 requestKeyframe()
                 return
             }
             clientViewport = vp
-            injector?.releaseOwnButton()   // 우리가 누른 채 남은 버튼만 놓는다
-            injector?.releaseHeldModifiers()
+            inputQueue.async { [self] in
+                injector?.releaseOwnButton()   // 우리가 누른 채 남은 버튼만 놓는다
+                injector?.releaseHeldModifiers()
+            injector?.cancelGestures()
+            }
             log("👋 접속: \(udp.peerDescription) 뷰포트 \(vw)x\(vh)")
             if opts.syntheticKB > 0 { startSynthetic(); return }
-            Task { await self.startStreaming() }
+            // 다른 종류의 클라가 이어받으면 코덱·커서 방식이 달라지므로 재시도 억제에 걸리지 않고 바로 다시 건다.
+            Task { await self.startStreaming(force: capsChanged) }
+
+        case .report:
+            guard caps.report else { return }
+            var r = ByteReader(data, offset: off)
+            guard let q = r.u16(), let l = r.u16() else { return }
+            rateLock.lock()
+            let was = rate.target
+            let to = rate.report(queueMs: Int(q), lostPermille: Int(l), now: CFAbsoluteTimeGetCurrent())
+            rateLock.unlock()
+            if let to {
+                encoder.setBitrate(to)
+                if to < was || to == opts.bitrate {
+                    log("📶 비트레이트 \(String(format: "%.1f", Double(was) / 1e6)) → \(String(format: "%.1f", Double(to) / 1e6))Mbps (지연 +\(q)ms · 유실 \(String(format: "%.1f", Double(l) / 10))%)")
+                }
+            }
 
         case .resize:
             var r = ByteReader(data, offset: off)
@@ -539,14 +689,24 @@ final class DeckServer {
             Task { await self.selectDisplay(id) }
 
         case .input:
-            handleInput(data, off)
+            inputQueue.async { [self] in handleInput(data, off) }
+
+        case .inputReliable:
+            guard inputReady || opts.dryInput else { return }
+            peerReliable = true
+            var r = ByteReader(data, offset: off)
+            guard let s = r.u32(), let base = r.u32(), let seq = r.u32() else { return }
+            let ready = reliable.receive(stream: s, base: base, seq: seq, body: data.subdata(in: (off + 12)..<data.count))
+            var w = ByteWriter(); w.u32(s); w.u32(reliable.expected)
+            udp.send(Packet.frame(.inputAck, tokenTag: tag, body: w.data))
+            for d in ready { inputQueue.async { [self] in handleInput(d, 0) } }
 
         case .ping:
             var r = ByteReader(data, offset: off)
             guard let t = r.u64() else { return }
             // 클라가 «지금 눌려 있다고 믿는» 버튼과 대조해 끼인 버튼을 푼다.
             // 떼기 패킷 하나가 UDP 에서 유실되면 그 버튼이 영원히 눌린 채 남기 때문이다.
-            if let mask = r.u8() { injector?.reconcileButtons(mask: mask) }
+            if let mask = r.u8(), !peerReliable { inputQueue.async { [self] in injector?.reconcileButtons(mask: mask) } }
             var w = ByteWriter(); w.u64(t)
             udp.send(Packet.frame(.pong, tokenTag: tag, body: w.data))
 
@@ -559,7 +719,11 @@ final class DeckServer {
             guard let fid = r.u32(), let n = r.u16(), n > 0 else { return }
             var idxs: [Int] = []
             for _ in 0..<n { guard let i = r.u16() else { break }; idxs.append(Int(i)) }
-            enqueueResend(fid: fid, indices: idxs)
+            // 지금 내보내는 중인 프레임에서 아직 안 보낸 조각의 NACK 은 유실이 아니다 — 뺀다.
+            framesLock.lock()
+            let limit = fid == sendingFid ? sentUpTo : Int.max
+            framesLock.unlock()
+            enqueueResend(fid: fid, indices: idxs.filter { $0 < limit })
 
         case .bye:
             log("👋 클라이언트 종료")
@@ -578,6 +742,9 @@ final class DeckServer {
             }
             log("🧪 입력 \(events.count)개 받음(주입 안 함): \(events.map(\.label).joined(separator: " "))")
             return
+        }
+        if opts.dryInput, injector == nil, let ev = InputEvent.decodeBatch(data, offset: off) {   // 화면 없이 전송만 시험할 때
+            ev.forEach { log("🧪 dry \($0.label)") }; return
         }
         guard let inj = injector else {
             if opts.verbose { log("⌨️  INPUT 수신했으나 injector 가 없다(스트리밍 전)") }
@@ -608,10 +775,12 @@ final class DeckServer {
             case .mouseDown(let b, let f): inj.mouseDown(b, flags: f)
             case .mouseUp(let b, _):       inj.mouseUp(b)   // 떼기는 누를 때의 모디파이어를 쓴다
             case .scroll(let y, let x):    inj.scroll(dy: y, dx: x)
+            case .raw(let g):              inj.raw(g)
+            case .touch(let n, let x, let y, let a): TouchForwarder.shared.send(count: n, x: x, y: y, aspect: a)
             case .text(let t):             inj.endComposing(); inj.text(t)
             }
         }
-        let trace = events.filter { if case .moveRel = $0 { return false }; if case .keyUp = $0 { return false }; return true }.map(\.label)
+        let trace = events.filter { if case .moveRel = $0 { return false }; if case .touch = $0 { return false }; if case .keyUp = $0 { return false }; if case .raw = $0 { return false }; return true }.map(\.label)
         if opts.verbose, !trace.isEmpty { log("⌨️  \(trace.joined(separator: " "))") }
     }
 
@@ -623,7 +792,7 @@ final class DeckServer {
     /// 🚨 상한은 «포인트»가 아니라 **백킹 픽셀**이다. Retina 맥에서 포인트(1512x982)를 상한으로 두면
     ///    실제로 있는 디테일(3024x1964)의 절반을 버리고, 폰이 그걸 다시 업스케일해 흐려진다.
     private func computeStreamSize(display: CGSize, backingScale: CGFloat) -> CGSize {
-        let boxW = min(clientViewport.width, CGFloat(opts.maxWidth))
+        let boxW = min(clientViewport.width, CGFloat(caps.streamLimit(default: opts.maxWidth)))
         let boxH = clientViewport.height
         guard display.width > 0, display.height > 0, boxW > 0, boxH > 0 else { return display }
         let scale = min(boxW / display.width, boxH / display.height, max(backingScale, 1.0))
@@ -636,9 +805,32 @@ final class DeckServer {
 
     /// [force] 는 폰이 화면을 바꿀 때 — 재시도 억제(3초)는 «실패가 초당 도는 것»을 막으려는 것이지
     /// 사용자의 전환을 막으려는 것이 아니다.
+    ///
+    /// 시작은 한 번에 하나만 돈다. 도는 중에 온 요청은 표시만 해 두고, 끝났을 때 적용된 것과 원하는 것이
+    /// 다르면 한 번 더 건다 — 안 그러면 HEVC 를 모르는 폰이 HEVC 를 받은 채 굳는다.
     private func startStreaming(force: Bool = false) async {
+        func enter() -> Bool {
+            startGate.lock(); defer { startGate.unlock() }
+            if starting { startAgain = true; if force { startAgainForce = true }; return false }
+            starting = true; return true
+        }
+        func again() -> Bool {
+            startGate.lock(); defer { startGate.unlock() }
+            let need = startAgain && streaming && (startAgainForce || appliedCaps != caps || appliedViewport != clientViewport)
+            startAgain = false; startAgainForce = false
+            if !need { starting = false }
+            return need
+        }
+        guard enter() else { return }
+        await startOnce(force: force)
+        while again() { await startOnce(force: true) }
+    }
+
+    private func startOnce(force: Bool) async {
         guard force || Date().timeIntervalSince(lastStartAttempt) > 3 else { return }
         lastStartAttempt = Date()
+        setReady(false)
+        let caps = self.caps, viewport = clientViewport
         do {
             // 모드를 먼저 바꾸고 «그 다음에» 크기를 읽어야 한다 — 순서가 바뀌면 옛 해상도로 스트림을 잡는다.
             // 🚨 --autoresize 는 «--display 로 명시한 화면»에만 건다.
@@ -678,24 +870,42 @@ final class DeckServer {
             let dispSize = CGSize(width: target.width, height: target.height)
             streamSize = computeStreamSize(display: dispSize, backingScale: target.backingScale)
 
-            try encoder.configure(width: Int(streamSize.width), height: Int(streamSize.height), fps: opts.fps)
+            // 커서를 영상에서 빼는 것은 모양을 실제로 읽을 수 있을 때만 — 아니면 커서가 아예 안 보인다.
+            if caps.cursor { cursorReady = await MainActor.run { _ = self.cursorWatcher.poll(); return !self.cursorWatcher.bodies.isEmpty } }
+            else { cursorReady = false }
+            dropHeld()
+            do {
+                try encoder.configure(width: Int(streamSize.width), height: Int(streamSize.height), fps: opts.fps, hevc: caps.hevc)
+            } catch where caps.hevc {
+                log("⚠️ HEVC 인코더 실패(\(error)) — H.264 로 보낸다")
+                try encoder.configure(width: Int(streamSize.width), height: Int(streamSize.height), fps: opts.fps)
+            }
+            encoder.setBitrate(currentBitrate)
             streamSize = CGSize(width: encoder.width, height: encoder.height)
 
             cropRect = CGRect(x: 0, y: 0, width: CGFloat(target.width), height: CGFloat(target.height))
             try await capture.start(displayID: target.id, outputSize: streamSize, fps: opts.fps,
-                                    showsCursor: opts.showsCursor, sourceRect: cropRect)
+                                    showsCursor: drawCursor, sourceRect: cropRect)
 
-            let inj = InputInjector(displayBounds: capture.displayBounds, streamSize: streamSize)
+            let inj = InputInjector(displayBounds: capture.displayBounds, streamSize: streamSize, target: inputTarget)
             inj.syncCursorFromSystem()
-            injector = inj
+            inputQueue.async { [self] in
+                injector = inj
+                setInputReady(true)
+                let (pid, why) = inputTarget.keyTarget()
+                log("⌨️ 지금 키를 받는 앱 \(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "모름") · 근거 \(why)")
+            }
 
-            log("🖥  캡처 \(target.name) \(target.width)x\(target.height)pt (백킹 \(target.pixelWidth)x\(target.pixelHeight)) → 스트림 \(Int(streamSize.width))x\(Int(streamSize.height)) @\(opts.fps)fps, \(opts.bitrate/1_000_000)Mbps (버스트 상한 \((opts.burstBps > 0 ? opts.burstBps : opts.bitrate * 3)/1_000_000)Mbps)")
+            log("🖥  캡처 \(target.name) \(target.width)x\(target.height)pt (백킹 \(target.pixelWidth)x\(target.pixelHeight)) → 스트림 \(Int(streamSize.width))x\(Int(streamSize.height)) @\(opts.fps)fps \(encoder.hevc ? "HEVC" : "H.264")\(drawCursor ? "" : " 커서분리")\(caps.report ? " 자동" : ""), \(currentBitrate/1_000_000)Mbps (버스트 상한 \((opts.burstBps > 0 ? opts.burstBps : opts.bitrate * 3)/1_000_000)Mbps)")
 
             sessionId = UInt32.random(in: 1...UInt32.max)
             resetSendQueue()
+            appliedCaps = caps; appliedViewport = viewport
             streaming = true
             sendWelcome()
             sendDisplays()
+            setReady(true)
+            if caps.cursor { DispatchQueue.main.async { self.sendCursor() } }
             requestKeyframe()
         } catch {
             log("❌ 스트리밍 시작 실패: \(error)")
@@ -705,6 +915,13 @@ final class DeckServer {
     /// 캡처를 **실제로** 내린다.
     /// 🚨 예전엔 BYE 에서 `streaming = false` 만 하고 SCStream 은 켜 둔 채였다. 그동안 맥은 계속
     ///    «화면 기록 중»이라 넷플릭스(FairPlay) 같은 DRM 영상이 검게 나왔다(2026-09-24 실측).
+    private func resetRate() {
+        rateLock.lock(); rate = RateController(ceiling: opts.bitrate); rateLock.unlock()
+        encoder.setBitrate(opts.bitrate)
+    }
+    private func dropHeld() { heldLock.lock(); held = nil; lastShown = nil; heldLock.unlock() }
+    private func setReady(_ on: Bool) { heldLock.lock(); ready = on; heldLock.unlock() }
+
     private func stopStreaming(_ reason: String) async {
         let wasCapturing = streaming || syntheticTimer != nil
         streaming = false
@@ -712,13 +929,24 @@ final class DeckServer {
         resetSendQueue()
         // 🚨 소리 모드는 세션과 함께 끝난다 — 맥 음소거를 여기서 반드시 되돌린다(BYE·10초 무응답 둘 다 이 길).
         await setAudioMode(.mac, why: reason, force: true)
-        injector?.releaseOwnButton()
-        injector?.releaseHeldModifiers()
-        injector = nil
+        setInputReady(false)
+        inputQueue.async { [self] in
+            injector?.releaseOwnButton()
+            injector?.releaseHeldModifiers()
+            injector?.cancelGestures()
+            injector = nil
+        }
+        udp.onReceiveQueue { [self] in
+            reliable.forget()
+            let (ok, dup, re, lost) = reliable.takeStats()
+            if ok > 0 { log("⌨️ 입력 \(ok)묶음 · 중복 버림 \(dup) · 순서 바로잡음 \(re) · 끝내 유실 \(lost)") }
+        }
         syntheticTimer?.cancel()
         syntheticTimer = nil
         await capture.stop()
+        dropHeld()
         encoder.stop()
+        resetRate()
         if wasCapturing { log("⏹  캡처 정지 — \(reason)") }
         if let h = headless {
             headless = nil
@@ -738,13 +966,15 @@ final class DeckServer {
             let newSize = computeStreamSize(display: CGSize(width: target.width, height: target.height),
                                             backingScale: target.backingScale)
             guard newSize != streamSize else { return }
-            try encoder.configure(width: Int(newSize.width), height: Int(newSize.height), fps: opts.fps)
+            dropHeld()
+            try encoder.configure(width: Int(newSize.width), height: Int(newSize.height), fps: opts.fps, hevc: encoder.hevc)
+            encoder.setBitrate(currentBitrate)
             streamSize = CGSize(width: encoder.width, height: encoder.height)
             cropRect = CGRect(x: 0, y: 0, width: CGFloat(target.width), height: CGFloat(target.height))
             try await capture.updateOutputSize(streamSize, fps: opts.fps,
-                                               showsCursor: opts.showsCursor, sourceRect: cropRect)
-            injector?.updateGeometry(displayBounds: capture.displayBounds, streamSize: streamSize,
-                                     viewRect: globalCrop())
+                                               showsCursor: drawCursor, sourceRect: cropRect)
+            let geo = (capture.displayBounds, streamSize, globalCrop())
+            inputQueue.async { [self] in injector?.updateGeometry(displayBounds: geo.0, streamSize: geo.1, viewRect: geo.2) }
 
             sendWelcome()
             requestKeyframe()
@@ -779,16 +1009,19 @@ final class DeckServer {
     /// DISPLAYS 를 보낸다. 목록은 [lastDisplays](스트리밍을 시작할 때·꽂고 뽑을 때 갱신).
     private func sendDisplays() {
         guard udp.hasPeer, streaming, !lastDisplays.isEmpty else { return }
+        udp.send(Packet.frame(.displays, tokenTag: tag, body: DisplayList.encode(displayEntries(lastDisplays))))
+    }
+
+    private func displayEntries(_ list: [ScreenCapture.DisplayInfo]) -> [DisplayList.Entry] {
         let mainID = CGMainDisplayID()
-        let entries = lastDisplays.map { d -> DisplayList.Entry in
+        return list.map { d -> DisplayList.Entry in
             var f: UInt8 = 0
             if d.isBuiltin { f |= DisplayList.builtin }
             if d.id == mainID { f |= DisplayList.main }
-            if d.id == capture.displayID { f |= DisplayList.current }
+            if streaming, d.id == capture.displayID { f |= DisplayList.current }
             return DisplayList.Entry(id: d.id, width: UInt16(clamping: d.width),
                                      height: UInt16(clamping: d.height), flags: f, name: d.name)
         }
-        udp.send(Packet.frame(.displays, tokenTag: tag, body: DisplayList.encode(entries)))
     }
 
     /// 폰이 «이 화면을 보여 달라»고 했다.
@@ -855,9 +1088,9 @@ final class DeckServer {
         guard streaming else { return }
         do {
             try await capture.updateOutputSize(streamSize, fps: opts.fps,
-                                               showsCursor: opts.showsCursor, sourceRect: cropRect)
-            injector?.updateGeometry(displayBounds: capture.displayBounds, streamSize: streamSize,
-                                     viewRect: globalCrop())
+                                               showsCursor: drawCursor, sourceRect: cropRect)
+            let geo = (capture.displayBounds, streamSize, globalCrop())
+            inputQueue.async { [self] in injector?.updateGeometry(displayBounds: geo.0, streamSize: geo.1, viewRect: geo.2) }
             requestKeyframe()
             if opts.verbose {
                 log("🔍 보는 영역 → (\(Int(cropRect.minX)),\(Int(cropRect.minY))) \(Int(cropRect.width))x\(Int(cropRect.height))pt")
@@ -872,10 +1105,11 @@ final class DeckServer {
         w.u32(sessionId)
         w.u16(UInt16(Int(streamSize.width)))
         w.u16(UInt16(Int(streamSize.height)))
-        w.u8(1)                       // codec: h264
+        w.u8(encoder.hevc ? 2 : 1)    // codec: 1 H.264 · 2 HEVC(청한 클라에게만)
         w.u16(UInt16(opts.fps))
         // ↓ 오디오 꼬리 8바이트(2026-11-08). 옛 클라는 앞 11바이트만 읽는다(Kotlin·iOS·DeckView 코드로 확인).
         audioCaps().encode(into: &w)
+        w.u8(3)     // serverCaps: bit0 = INPUT_R · bit1 = 트랙패드 원본(raw) (2026-12-24)
         udp.send(Packet.frame(.welcome, tokenTag: tag, body: w.data))
     }
 
@@ -1144,6 +1378,8 @@ final class DeckServer {
             offset += n
         }
         let frameBytes = packets.reduce(0) { $0 + $1.count }
+        framesLock.lock()
+        sendingFid = fid; sentUpTo = 0
         recentFrames.append((fid: fid, packets: packets, at: Date(), bytes: frameBytes))
         // 오래된 것부터 버린다 — 시간 먼저, 그 다음 총량.
         let cutoff = Date().addingTimeInterval(-recentFramesTTL)
@@ -1152,14 +1388,19 @@ final class DeckServer {
         while held > recentFramesMaxBytes, recentFrames.count > 1 {
             held -= recentFrames.removeFirst().bytes
         }
+        framesLock.unlock()
 
         for (idx, pkt) in packets.enumerated() {
             udp.send(pkt)
             sentBytes += pkt.count
             let c = min(left, pkt.count - Proto.headerSize - fragHeader); left -= c; consumed(c)
             // 임계를 24 → 8 로 낮춘다. 장면 전환에서는 **델타도** 커져서 같이 터진다.
-            if total > 8, pace > 0, idx % paceEvery == paceEvery - 1 { usleep(pace) }
+            if total > 8, pace > 0, idx % paceEvery == paceEvery - 1 {
+                framesLock.lock(); sentUpTo = idx + 1; framesLock.unlock()
+                usleep(pace)
+            }
         }
+        framesLock.lock(); sentUpTo = Int.max; framesLock.unlock()
         sentFrames += 1
     }
 }
@@ -1168,6 +1409,7 @@ final class DeckServer {
 
 var opts = parseArgs()
 
+if opts.selfTest { runSelfTest(); exit(0) }
 if opts.printGolden {
     print(DisplayList.goldenHex)
     exit(0)

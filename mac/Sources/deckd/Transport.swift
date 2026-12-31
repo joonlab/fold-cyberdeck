@@ -64,6 +64,7 @@ final class UDPServer {
                     if n < 0 && errno != EINTR { usleep(2000) }
                     continue
                 }
+                self.runChores()
                 let data = Data(buf[0..<n])
                 guard let (type, off) = Packet.parse(data, expectedTag: expectedTag) else {
                     continue  // 토큰 불일치·쓰레기 패킷은 조용히 버린다
@@ -77,8 +78,13 @@ final class UDPServer {
     }
 
     /// 이 주소를 세션 주인으로 삼는다(HELLO).
-    func adopt(_ from: sockaddr_in) {
-        peerLock.lock(); peer = from; peerLastSeen = Date(); peerLock.unlock()
+    /// 주인이 바뀌었으면 true.
+    @discardableResult
+    func adopt(_ from: sockaddr_in) -> Bool {
+        peerLock.lock(); defer { peerLock.unlock() }
+        let changed = peer?.sin_addr.s_addr != from.sin_addr.s_addr || peer?.sin_port != from.sin_port
+        peer = from; peerLastSeen = Date()
+        return changed
     }
 
     /// 주인이 보낸 패킷이면 생존 시각을 갱신하고 true.
@@ -129,6 +135,12 @@ final class UDPServer {
         }
         return sent == data.count
     }
+
+    /// 수신 스레드가 쥔 상태를 읽을 때. 수신 루프는 그 큐를 놓지 않으므로 다음 패킷 앞에서 돌린다.
+    private var chores: [() -> Void] = []
+    private let choreLock = NSLock()
+    func onReceiveQueue(_ f: @escaping () -> Void) { choreLock.lock(); chores.append(f); choreLock.unlock() }
+    private func runChores() { choreLock.lock(); let c = chores; chores = []; choreLock.unlock(); c.forEach { $0() } }
 
     func stop() {
         running = false
