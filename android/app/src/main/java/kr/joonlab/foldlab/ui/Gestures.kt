@@ -58,17 +58,20 @@ data class GestureProfile(
     val sensitivity: Float = 1f,
     val invertScroll: Boolean = false,
     val zoomLevel: Float = 1f,
-    val tapEnabled: Boolean = true
+    val tapEnabled: Boolean = true,
+    /** 한 손가락 스크롤 배율(스트림 면). 1 = 손가락이 간 픽셀만큼 맥에 보낸다. 맥·앱에 따라 많이 넘어가면 줄인다. */
+    val scrollScale: Float = 1f
 ) {
     companion object {
         /** 스트림 면(맥 화면). 면이 크므로 세 손가락 판정도 넉넉히. */
-        fun stream(invertScroll: Boolean, zoomLevel: Float, tapEnabled: Boolean) = GestureProfile(
+        fun stream(invertScroll: Boolean, zoomLevel: Float, tapEnabled: Boolean, scrollScale: Float = 1f) = GestureProfile(
             oneFinger = OneFinger.ScrollUnderFinger,
             twoFinger = TwoFinger.ZoomAndPan,
             threeFingerSlop = 70f,
             invertScroll = invertScroll,
             zoomLevel = zoomLevel,
-            tapEnabled = tapEnabled
+            tapEnabled = tapEnabled,
+            scrollScale = scrollScale
         )
 
         /** 노트북식 트랙패드 스트립. */
@@ -215,7 +218,7 @@ fun Modifier.deckGestures(profile: GestureProfile, sink: GestureSink): Modifier 
                                 placed = true
                                 ev.changes.firstOrNull()?.position?.let { s.value.placeCursor(it) }
                             }
-                            val k = (if (cur.invertScroll) -1f else 1f) / cur.zoomLevel
+                            val k = (if (cur.invertScroll) -1f else 1f) / cur.zoomLevel * cur.scrollScale
                             remX += pan.x * k; remY += pan.y * k
                             val dx = remX.toInt(); val dy = remY.toInt()
                             if (dx != 0 || dy != 0) { remX -= dx; remY -= dy; s.value.scroll(dy, dx) }

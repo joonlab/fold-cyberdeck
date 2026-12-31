@@ -19,6 +19,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -60,7 +61,9 @@ fun TrackpadStrip(
     onMic: (() -> Unit)? = null,
     micOn: Boolean = false,
     /** 켜져 있을 때 아래에 적을 한 마디(`기기`/`망`). */
-    micNote: String = ""
+    micNote: String = "",
+    /** 닿아 있는 손가락 수와 첫 손가락 위치(0..1, 왼쪽 위 원점), 패드 가로/세로 비. null 이면 보내지 않는다. */
+    onTouches: ((Int, Float, Float, Float) -> Unit)? = null
 ) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -72,6 +75,7 @@ fun TrackpadStrip(
                 onClick = onClick,
                 onZoom = onZoom,
                 onMacGesture = onMacGesture,
+                onTouches = onTouches,
                 modifier = Modifier.weight(1f).fillMaxHeight()
             )
             if (onMic != null) {
@@ -104,8 +108,10 @@ private fun TrackpadSurface(
     onClick: () -> Unit,
     onZoom: (Float, Float, Float) -> Unit,
     onMacGesture: (Int) -> Unit,
+    onTouches: ((Int, Float, Float, Float) -> Unit)?,
     modifier: Modifier
 ) {
+    val touches = rememberUpdatedState(onTouches)
     var gmode by remember { mutableStateOf(GestureMode.Idle) }
     val active = gmode != GestureMode.Idle
 
@@ -124,6 +130,23 @@ private fun TrackpadSurface(
         modifier
             .clip(RoundedCornerShape(8.dp))
             .background(DeckColors.trackball)
+            // 접촉을 «보기만» 한다(소비하지 않음) — 아래 제스처 판정은 그대로 돈다.
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    var last = 0
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        val cb = touches.value
+                        val down = ev.changes.filter { it.pressed }
+                        if (cb == null) { last = 0; continue }
+                        if (down.isEmpty()) { if (last != 0) cb(0, 0f, 0f, 1f); last = 0; continue }
+                        val p = down[0].position
+                        val w = size.width.toFloat().coerceAtLeast(1f); val h = size.height.toFloat().coerceAtLeast(1f)
+                        cb(down.size, p.x / w, p.y / h, w / h)
+                        last = down.size
+                    }
+                }
+            }
             .deckGestures(GestureProfile.trackpad(sensitivity, zoomLevel), sink),
         contentAlignment = Alignment.Center
     ) {

@@ -71,6 +71,8 @@ object Proto {
     /** 모디파이어를 실은 클릭 — u8 button · u32 flags. **모디파이어가 있을 때만** 쓴다(옛 deckd 는 배치를 버린다). */
     const val K_MOUSE_DOWN_MODS: Byte = 9
     const val K_MOUSE_UP_MODS: Byte = 10
+    /** 폰 트랙패드의 접촉(손가락 수·첫 손가락 위치). 옛 deckd 는 모르는 종류라 **따로 떼어 낸 배치**로만 보낸다. */
+    const val K_TOUCH: Byte = 12
 
     fun tokenTag(token: String): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(token.toByteArray()).copyOf(8)
@@ -141,6 +143,12 @@ class InputBatch {
     fun scroll(dy: Int, dx: Int) = apply {
         out.write(Proto.K_SCROLL.toInt()); u16(dy.coerceIn(-32768, 32767) and 0xffff)
         u16(dx.coerceIn(-32768, 32767) and 0xffff); count++
+    }
+    /** [x]·[y] 는 패드 왼쪽 위 원점 0..1, [aspect] 는 패드 가로/세로 비. */
+    fun touch(count: Int, x: Float, y: Float, aspect: Float) = apply {
+        out.write(Proto.K_TOUCH.toInt()); out.write(count.coerceIn(0, 10))
+        u16((x.coerceIn(0f, 1f) * 65535f).toInt()); u16((y.coerceIn(0f, 1f) * 65535f).toInt())
+        u16((aspect * 1000f).toInt().coerceIn(1, 65535)); this.count++
     }
     fun text(s: String) = apply {
         val b = s.toByteArray(Charsets.UTF_8)

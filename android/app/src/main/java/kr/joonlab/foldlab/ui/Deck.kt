@@ -10,7 +10,9 @@ object DeckColors {
     val bg          = Color(0xFF0D1117)   // 리얼 블랙 베이스
     val panel       = Color(0xFF101216)
     val keycap      = Color(0xFF3B4252)   // 슬레이트 블루 — 일반 키
-    val keycapDown  = Color(0xFF4C566A)
+    val keycapDown  = Color(0xFF7B88A1)   // 눌림 — 전(4C566A)에는 안 눌린 키와 거의 같아 보였다
+    val enter       = Color(0xFF3E8E6A)   // ↵ 전용
+    val enterDown   = Color(0xFF63B890)
     val accent      = Color(0xFFE5A93C)   // 머스타드 옐로우 — ESC·모디파이어·Space
     val accentDown  = Color(0xFFF0C070)
     val mouseBtn    = Color(0xFF5E81AC)   // 마우스 클릭 버튼

@@ -36,6 +36,16 @@ class Hangul {
     private var jung: Char? = null
     private var jong: Char? = null
 
+    /**
+     * 방금 확정돼 나간 음절(다음 자모를 치는 바람에 밀려 나간 것). 뒤 자모를 ⌫ 로 다 지우면
+     * 이 음절을 **다시 조합 중으로** 되돌린다 — `해` `ㅏ`(오타) `⌫` `ㅇ` 이 `해ㅇ` 이 아니라 `행` 이 되게.
+     * 2026-12-29 화면 녹화에서 `행사` 가 `해ㅇ사` 로 들어간 것이 이 경우였다.
+     */
+    private var prev: Triple<Char, Char, Char?>? = null
+    /** 마지막 [backspace] 가 앞 음절을 다시 열었다 — 그 글자는 이미 맥에 있으니 다시 보내면 안 된다. */
+    var reopened: Boolean = false
+        private set
+
     /** 지금 조합 중인 글자(없으면 빈 문자열). */
     val composing: String
         get() {
@@ -104,11 +114,19 @@ class Hangul {
                 }
             }
         }
+        if (out.isNotEmpty()) {
+            val c = out[0]
+            prev = if (out.length == 1 && c in '\uAC00'..'\uD7A3') {
+                val i = c - '\uAC00'
+                Triple(CHO[i / 588], JUNG[(i % 588) / 28], (i % 28).let { if (it == 0) null else JONG[it] })
+            } else null
+        }
         return out
     }
 
     /** 백스페이스. 조합 중이면 한 조각만 지우고 true, 조합이 없으면 false(맥으로 Delete 를 보낼 것). */
     fun backspace(): Boolean {
+        reopened = false
         when {
             jong != null -> {
                 val split = JONG_SPLIT[jong]
@@ -124,11 +142,17 @@ class Hangul {
             cho != null -> cho = null
             else -> return false
         }
+        val p = prev
+        if (cho == null && jung == null && p != null) {
+            cho = p.first; jung = p.second; jong = p.third
+            prev = null
+            reopened = true
+        }
         return true
     }
 
     /** 조합 중인 것을 확정해 내보낸다(스페이스·엔터·영문 전환·포커스 이동 시). */
-    fun finish(): String = flush()
+    fun finish(): String { prev = null; return flush() }
 
     fun hasComposing(): Boolean = cho != null || jung != null
 

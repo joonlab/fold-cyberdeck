@@ -31,6 +31,10 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.animation.core.animateIntAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -243,9 +247,39 @@ fun CyberdeckScreen(
     /** 커버 압축 키보드의 숫자·기호 레이어. */
     var numLayer by remember { mutableStateOf(false) }
     var dock by remember { mutableStateOf(DockState.Collapsed) }
+    /** 「입력」 버튼이 열 모습 — 마지막에 쓰던 것을 기억한다. 전에는 늘 패널이 먼저 나와 FULL 을 한 번 더 눌러야 했다. */
+    var dockLast by remember {
+        mutableStateOf(if (prefs.getString("dockLast", "") == "full") DockState.FullKeyboard else DockState.Panel)
+    }
+    fun setDock(d: DockState) {
+        dock = d
+        if (d != DockState.Collapsed && d != dockLast) {
+            dockLast = d
+            prefs.edit().putString("dockLast", if (d == DockState.FullKeyboard) "full" else "panel").apply()
+        }
+    }
+    /** 독을 밀어 숨긴 변. null 이면 보인다. */
+    var dockHidden by remember { mutableStateOf<DockEdge?>(null) }
+    /** FULL 키보드가 열려 있는 동안 맥 화면을 키보드 높이만큼 위로 민다 — 맨 아래 입력 줄이 가려지지 않게. */
+    var liftOn by remember { mutableStateOf(prefs.getBoolean("lift", true)) }
+    var fullDockPx by remember { mutableIntStateOf(0) }
+    /**
+     * 방금 친 글자의 사본(확정된 부분). 독 손잡이 줄에 [composing] 과 이어 보인다.
+     * 맥 화면을 읽어 오는 것이 아니라 **보낸 것을 적어 둔 것**이라, 커서가 옮겨 가는 동작
+     * (클릭·방향키·Enter·단축키)에서는 비운다.
+     */
+    var echoBase by remember { mutableStateOf("") }
+    fun echoAdd(t: String) { if (t.isNotEmpty()) echoBase = (echoBase + t).takeLast(240) }
     var absMode by remember { mutableStateOf(false) }
     var tapClick by remember { mutableStateOf(true) }
     var invertScroll by remember { mutableStateOf(false) }
+    /**
+     * 화면 위 한 손가락 스크롤 배율. 칩으로 1 → 0.7 → 0.5 → 0.35 → 1 순환, **맥별로** 기억한다.
+     * 같은 손동작이 맥마다 다르게 느껴진다(2026-12-29: 한 맥은 알맞고 다른 맥은 빠르다는 신고.
+     * 빠르다는 맥에 도착한 값은 폰이 보낸 그대로였다 — 1x 는 손가락 1px 에 맥 1pt 라, 화면에서는 손가락보다 약 1.7배 간다).
+     */
+    fun scrollKey(sv: DeckServer) = "scroll:${sv.host}:${sv.port}"
+    var scrollScale by remember { mutableFloatStateOf(prefs.getFloat(scrollKey(servers[serverIdx]), 1f)) }
     val sens = 2.0f
 
     var zoom by remember { mutableFloatStateOf(1f) }
@@ -274,6 +308,7 @@ fun CyberdeckScreen(
         prefs.edit().putInt("server", serverIdx).apply()
         // 그 맥에서 마지막으로 고른 소리 — 접속 «전에» 넣어 둔다
         audioWanted = savedAudio(servers[i])
+        scrollScale = prefs.getFloat(scrollKey(servers[i]), 1f)
         client.setAudioMode(audioWanted)
         if (token.isNotBlank() && streamPx.first > 0) {
             client.connect(servers[serverIdx].host, servers[serverIdx].port,
@@ -299,6 +334,23 @@ fun CyberdeckScreen(
 
     fun send(block: InputBatch.() -> Unit) { client.sendInput(InputBatch().apply(block)) }
 
+    // ── 띠의 ⌘ 칩이 «왼쪽 ⌘»인지 «오른쪽 ⌘»인지. 칩을 길게 누르면 바뀐다.
+    //    왼쪽(기본)은 전과 같다 — 다음 키·클릭에 ⌘ 플래그만 싣는다.
+    //    오른쪽은 맥에 «오른쪽 ⌘ 키를 누르고 있다»를 실제 키 이벤트(0x36)로 알린다.
+    //    오른쪽 ⌘ 를 쥐고 있을 때만 켜지는 맥 앱(트랙패드 조작판 등)이 이 칩으로 켜지게 하려는 것이다.
+    var cmdRight by remember { mutableStateOf(prefs.getBoolean("cmdRight", false)) }
+    var cmdRightDown by remember { mutableStateOf(false) }
+    LaunchedEffect(mods, cmdRight, stats.connected) {
+        if (!stats.connected) { cmdRightDown = false; return@LaunchedEffect }   // 끊기면 맥이 스스로 놓는다
+        val want = cmdRight && (mods and MacFlags.COMMAND) != 0
+        if (want != cmdRightDown) {
+            cmdRightDown = want
+            // 뗄 때는 칩의 ⌘ 를 빼고 보낸다(물리 키보드로 쥔 것은 그대로 둔다).
+            val held = if (want) mods or hwMods else (mods and MacFlags.COMMAND.inv()) or hwMods
+            send { key(want, 0x36, held) }
+        }
+    }
+
     /**
      * 🚨 조합 중인 글자도 **맥에 바로 넣는다** — 바뀌면(안→않) ⌫ 로 지우고 다시 넣는다.
      *    전에는 완성될 때까지 폰 띠에만 두었다가 다음 글자·스페이스 때 보내서, 마지막 글자가
@@ -309,6 +361,7 @@ fun CyberdeckScreen(
         val now = hangul.composing
         val back = shownComposing
         val put = out + now
+        echoAdd(out)
         send {
             repeat(back) { key(true, MacKey.DELETE, 0); key(false, MacKey.DELETE, 0) }
             if (put.isNotEmpty()) text(put)
@@ -317,14 +370,16 @@ fun CyberdeckScreen(
         composing = now
     }
     /** 조합을 끝낸다 — 글자는 이미 맥에 들어가 있으니 보낼 것은 없다. */
-    fun commitComposing() { hangul.finish(); composing = ""; shownComposing = 0 }
+    fun commitComposing() { echoAdd(hangul.finish()); composing = ""; shownComposing = 0 }
+    /** 조합을 끝내고 «방금 친 글자»도 비운다 — 커서가 다른 데로 가는 동작에서. */
+    fun endTyping() { commitComposing(); echoBase = "" }
 
     // ── 클릭 — 켜 둔 모디파이어(⌘·opt·^·⇧)를 그 클릭에 싣는다(⌘-클릭 · ⇧-클릭 선택 확장).
     //    ⇧ 는 키보드에서처럼 한 번 쓰면 풀리고, ⌘·opt 는 칩을 끌 때까지 남는다.
     fun clickFlags() = (mods or hwMods) and (MacFlags.SHIFT or MacFlags.CONTROL or MacFlags.OPTION or MacFlags.COMMAND)
     fun consumeShift() { if ((mods and MacFlags.SHIFT) != 0) mods = mods and MacFlags.SHIFT.inv() }
     fun click() {
-        commitComposing()      // 클릭하면 커서가 옮겨 간다 — 이어 조합하면 엉뚱한 글자를 지운다
+        endTyping()            // 클릭하면 커서가 옮겨 간다 — 이어 조합하면 엉뚱한 글자를 지운다
         val f = clickFlags()
         send { mouse(true, 0, f); mouse(false, 0, f) }
         consumeShift()
@@ -343,6 +398,7 @@ fun CyberdeckScreen(
     val dictation = remember {
         Dictation(ctx) { said ->
             commitComposing()          // 한글 조합 중이면 먼저 확정 — 섞이면 글자가 깨진다
+            echoAdd("$said ")
             send { text("$said ") }    // 마디 사이를 띄운다
         }
     }
@@ -421,21 +477,38 @@ fun CyberdeckScreen(
                     commitComposing()
                 }
                 if (cmdish) {
+                    endTyping()        // ⌘A·⌘V … — 무엇이 바뀌었는지 폰은 모른다
                     MacKey.forChar(a.ch)?.let { vk ->
                         val flags = mods or (if (shift) MacFlags.SHIFT else 0)
                         send { key(true, vk.first, flags); key(false, vk.first, flags) }
                     }
                 } else {
                     // 글자는 항상 유니코드 — 키코드는 맥 IME 가 재해석한다
-                    send { text((if (shift) MacKey.shiftChar(a.ch) else a.ch).toString()) }
+                    val t = (if (shift) MacKey.shiftChar(a.ch) else a.ch).toString()
+                    commitComposing()
+                    echoAdd(t)
+                    send { text(t) }
                 }
                 if (shift) mods = mods and MacFlags.SHIFT.inv()
             }
             is KeyAction.Vk -> {
                 if (a.code == MacKey.DELETE && hangul.hasComposing()) {
-                    hangul.backspace(); showComposing(""); return
+                    hangul.backspace()
+                    if (hangul.reopened) {
+                        // 뒤 자모를 다 지워 **앞 음절이 다시 열렸다.** 그 글자는 이미 맥에 있다 —
+                        // 지운 조각만 맥에서 지우고, 앞 음절은 «조합 중»으로 표시만 되돌린다(다시 보내면 두 번 들어간다).
+                        val back = shownComposing
+                        send { repeat(back) { key(true, MacKey.DELETE, 0); key(false, MacKey.DELETE, 0) } }
+                        shownComposing = hangul.composing.length
+                        composing = hangul.composing
+                        echoBase = echoBase.dropLast(1)
+                    } else showComposing("")
+                    return
                 }
-                commitComposing()      // 방향키·Tab·Enter… — 커서가 옮겨 가니 조합은 여기서 끝
+                val plainDelete = a.code == MacKey.DELETE &&
+                    (mods and (MacFlags.COMMAND or MacFlags.CONTROL or MacFlags.OPTION)) == 0
+                if (plainDelete) { commitComposing(); echoBase = echoBase.dropLast(1) }
+                else endTyping()       // 방향키·Tab·Enter… — 커서가 옮겨 가니 조합은 여기서 끝
                 send { key(true, a.code, mods); key(false, a.code, mods) }
                 if ((mods and MacFlags.SHIFT) != 0) mods = mods and MacFlags.SHIFT.inv()
             }
@@ -481,7 +554,7 @@ fun CyberdeckScreen(
         //    그래야 ^Space 로 고른 한국어·일본어(히라가나 변환 후보창 포함)가 진짜 맥 키보드처럼 먹는다
         //    (2026-10-12: 유니코드로 보내면 맥 입력 소스를 바꿔도 아무 효과가 없었다).
         //    화면 키보드 쪽 조합 중인 글자가 있으면 먼저 확정한다.
-        commitComposing()
+        endTyping()
         // 맥의 진짜 방향키·내비 키는 Fn(+숫자패드) 플래그를 달고 온다. 없으면 ^← (스페이스 전환)·
         // ^↑ (미션 컨트롤) 같은 시스템 단축키가 안 먹는다(2026-10-12 실측 — 화면 칩의 macGesture 와 같은 함정).
         val g = f or HwKeys.extraFlags(k.mac)
@@ -524,7 +597,7 @@ fun CyberdeckScreen(
         override fun tap(at: Offset) {
             val pt = toStream(at) ?: return
             if (!tapClick) { send { moveAbs(pt.first, pt.second) }; return }
-            commitComposing()
+            endTyping()
             val f = clickFlags()
             send { moveAbs(pt.first, pt.second); mouse(true, 0, f); mouse(false, 0, f) }
             consumeShift()
@@ -534,10 +607,17 @@ fun CyberdeckScreen(
         GestureProfile.stream(
             invertScroll = invertScroll,
             zoomLevel = zoom,
-            tapEnabled = absMode || tapClick
+            tapEnabled = absMode || tapClick,
+            scrollScale = scrollScale
         ),
         streamSink
     )
+
+    /** 독이 열려 있어 손잡이 줄이 «방금 친 글자»를 보여 주는 중 — 아래 조합 말풍선은 겹치니 끈다. */
+    val echoInDock = landscape && dock != DockState.Collapsed && dockHidden == null
+    val liftTarget = if (landscape && dock == DockState.FullKeyboard && dockHidden == null && liftOn && fullDockPx > 0)
+        fullDockPx + with(LocalDensity.current) { 10.dp.roundToPx() } else 0
+    val liftPx by animateIntAsState(liftTarget, tween(160), label = "lift")
 
     @Composable
     fun StreamBox(modifier: Modifier) {
@@ -545,9 +625,11 @@ fun CyberdeckScreen(
             modifier
                 .background(Color.Black)
                 .onSizeChanged { streamPx = it.width to it.height; client.updateViewport(it.width, it.height) }
-                .then(streamGestures)
         ) {
-            StreamSurface(client, Modifier.fillMaxSize())
+            // 화면과 그 위 제스처만 민다(같이 밀어야 누른 자리가 맞는다). 배지·알림은 제자리에 둔다.
+            Box(Modifier.fillMaxSize().offset { IntOffset(0, -liftPx) }.then(streamGestures)) {
+                StreamSurface(client, Modifier.fillMaxSize())
+            }
             ModeBadge(korean, mods or hwMods or (if (oneShotShift) MacFlags.SHIFT else 0), macIme = hwKeyboard, modifier = Modifier.align(Alignment.TopEnd).padding(6.dp))
             if (landscape) {
                 TelemetryPill(stats, servers[serverIdx].name,
@@ -557,7 +639,7 @@ fun CyberdeckScreen(
             //   초록 = 받아쓰는 중(아직 안 보낸 말) · 머스타드 = 한글 조합 중 · 빨강 = 알림
             val hint: Pair<String, Color>? = when {
                 dictation.partial.isNotEmpty() -> dictation.partial to DeckColors.ok
-                composing.isNotEmpty() -> composing to DeckColors.accent
+                composing.isNotEmpty() && !echoInDock -> composing to DeckColors.accent
                 dictation.message != null -> dictation.message!! to DeckColors.bad
                 audioNote != null -> audioNote!! to DeckColors.bad
                 else -> null
@@ -595,10 +677,11 @@ fun CyberdeckScreen(
         ChipSpec("abs", "ABS", absMode),
         ChipSpec("han", "한/영", korean),
         ChipSpec("tap", "TAP", tapClick),
-        ChipSpec("cmd", "⌘", (mods and MacFlags.COMMAND) != 0),
+        ChipSpec("cmd", if (cmdRight) "⌘R" else "⌘", (mods and MacFlags.COMMAND) != 0, hold = true),
         ChipSpec("opt", "opt", (mods and MacFlags.OPTION) != 0),
         ChipSpec("zoom", if (zoom > 1.02f) "⤢%.1fx".format(zoom) else "⤢1x", zoom > 1.02f),
         ChipSpec("invert", "↕반전", invertScroll),
+        ChipSpec("scr", "스크롤 %sx".format(if (scrollScale == 1f) "1" else scrollScale.toString()), scrollScale != 1f),
         audioChip(stats, audioWanted),
         ChipSpec("sync", "SYNC"),
         ChipSpec("end", "END")
@@ -611,8 +694,18 @@ fun CyberdeckScreen(
             "han" -> { commitComposing(); korean = !korean }
             "tap" -> tapClick = !tapClick
             "cmd" -> mods = mods xor MacFlags.COMMAND
+            // 길게 = 왼쪽 ⌘ ↔ 오른쪽 ⌘. 켜 둔 채 바꾸면 헷갈리므로 먼저 끈다.
+            "cmd$CHIP_HOLD" -> {
+                mods = mods and MacFlags.COMMAND.inv()
+                cmdRight = !cmdRight
+                prefs.edit().putBoolean("cmdRight", cmdRight).apply()
+            }
             "opt" -> mods = mods xor MacFlags.OPTION
             "invert" -> invertScroll = !invertScroll
+            "scr" -> {
+                scrollScale = when { scrollScale > 0.9f -> 0.7f; scrollScale > 0.6f -> 0.5f; scrollScale > 0.4f -> 0.35f; else -> 1f }
+                prefs.edit().putFloat(scrollKey(servers[serverIdx]), scrollScale).apply()
+            }
             "sync" -> client.requestKeyframe()
             // 탭 = 맥 → 폰 → 둘 순환 · 길게 = 소리 설정
             "audio" -> {
@@ -639,7 +732,13 @@ fun CyberdeckScreen(
         Box(Modifier.fillMaxSize().background(DeckColors.bg).safeDrawingPadding()) {
             StreamBox(Modifier.fillMaxSize())
             FloatingDock(
-                state = dock, onState = { dock = it },
+                state = dock, onState = { setDock(it) },
+                reopenAs = dockLast,
+                hiddenEdge = dockHidden, onHide = { dockHidden = it },
+                echo = if (hwKeyboard) "" else echoBase + composing,
+                lift = liftOn,
+                onLift = { liftOn = !liftOn; prefs.edit().putBoolean("lift", liftOn).apply() },
+                onFullHeight = { fullDockPx = it },
                 korean = korean, activeMods = mods, sensitivity = sens,
                 onKey = ::onKey,
                 onMove = { dx, dy -> send { moveRel(dx, dy) } },
@@ -652,6 +751,8 @@ fun CyberdeckScreen(
                 onMic = ::toggleMic,
                 micOn = dictation.listening,
                 micNote = micNote,
+                cmdRight = cmdRight,
+                onTouches = if (cmdRightDown) ({ n, x, y, a -> send { touch(n, x, y, a) } }) else null,
                 // ⚠️ zone 은 뺀다 — 세로 배치(스트림/키보드/패드 비율)를 고르는 토글이라
                 //    가로에서는 아무 효과가 없다. 죽은 컨트롤을 보여 주면 «눌렀는데 안 된다»가 된다.
                 // 제스처 칩(SP< SP> MC 앱창)도 이 목록이 나른다 — onChip 이 이미 quick() 으로 보낸다.
@@ -692,6 +793,9 @@ fun CyberdeckScreen(
                     onMic = ::toggleMic,
                     micOn = dictation.listening,
                     micNote = micNote,
+                    // ⌘R 을 쥐고 있는 동안만 접촉을 맥에 알린다(맥의 조작판 앱이 구획으로 쓴다).
+                    // 따로 떼어 낸 배치로 보낸다 — 옛 deckd 는 모르는 종류가 든 배치를 통째로 버린다.
+                    onTouches = if (cmdRightDown) ({ n, x, y, a -> send { touch(n, x, y, a) } }) else null,
                     modifier = Modifier.fillMaxWidth()
                         .weight(
                             when {
@@ -785,8 +889,8 @@ private fun TelemetryPill(stats: DeckStats, serverName: String, modifier: Modifi
     ) {
         Text(
             if (stats.connected)
-                "%s · T1 %.2fMbps %dfps net %dms"
-                    .format(serverName, stats.bitrateBps / 1_000_000.0, stats.fps, stats.latencyMs)
+                // 맥 메뉴바 왼쪽(앱 메뉴)을 덮는 자리라 짧게 쓴다. 비트레이트는 세로 텔레메트리 줄에 있다.
+                "%s · %dms · %dfps".format(serverName, stats.latencyMs, stats.fps)
             else "$serverName · 연결 안 됨",
             color = if (stats.connected) DeckColors.textDim else DeckColors.bad,
             fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1

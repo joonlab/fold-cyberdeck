@@ -11,6 +11,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalView
+import android.view.HapticFeedbackConstants
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.font.FontFamily
@@ -80,7 +82,8 @@ object KeyRows {
         KeyDef("opt", 1f, KeyAction.Mod(kr.joonlab.foldlab.net.MacFlags.OPTION), accent = true),
         KeyDef("⌘", 1f, KeyAction.Mod(kr.joonlab.foldlab.net.MacFlags.COMMAND), accent = true),
         KeyDef("한/영", 1.4f, KeyAction.HanYeong, accent = true),
-        KeyDef("↵", 1.4f, KeyAction.Vk(MacKey.RETURN)),
+        // 넓게 — 2026-12-29 녹화에서 이 줄의 ↵ 를 못 찾고 FULL 키보드로 돌아가 눌렀다.
+        KeyDef("↵", 1.9f, KeyAction.Vk(MacKey.RETURN)),
         KeyDef("⌫", 1.2f, KeyAction.Vk(MacKey.DELETE)),
         KeyDef("←", 1f, KeyAction.Vk(MacKey.LEFT)),
         KeyDef("↑", 1f, KeyAction.Vk(MacKey.UP)),
@@ -312,7 +315,11 @@ fun Keycap(
         mustard -> if (down) DeckColors.accentDown else DeckColors.accent
         else -> if (down) DeckColors.keycapDown else DeckColors.keycap
     }
+    // ↵ 는 «보내기»다 — 다른 키와 같은 색·작은 글리프면 찾지 못한다. 머스타드(켜짐·강조)와도 다른 색을 준다.
+    val isEnter = (key.action as? KeyAction.Vk)?.code == MacKey.RETURN
+    val bg2 = if (isEnter) (if (down) DeckColors.enterDown else DeckColors.enter) else bg
     val fg = if (mustard) DeckColors.bg else DeckColors.text
+    val view = LocalView.current
 
     // 라벨이 한 글자인 키만 바꾼다 — `space` 같은 이름표를 " " 로 만들면 안 된다.
     val label = when (val a = key.action) {
@@ -331,11 +338,13 @@ fun Keycap(
             // 화면에 보이는 각인은 ⇧·한영에 따라 바뀌므로 식별자로 쓰면 안 된다.
             .semantics(mergeDescendants = true) { testTag = "key:" + key.label }
             .clip(RoundedCornerShape(4.dp))
-            .background(bg)
+            .background(bg2)
             .pointerInput(key, repeatable) {
                 detectTapGestures(
                     onPress = {
                         down = true
+                        // 화면 키에는 촉감이 없다 — 눌렸다는 것을 손에 알린다(시스템 「키보드 진동」 설정을 따른다).
+                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         onTap()
                         // 길게 누르면 연타 — ⌫·방향키가 한 번씩만 먹으면 못 쓴다.
                         val repeater = if (repeatable) scope.launch {
@@ -354,10 +363,11 @@ fun Keycap(
             label,
             color = fg,
             fontSize = when {
+                isEnter -> 24.sp
                 label.length >= 4 -> 8.sp
-                label.length == 3 -> 9.5.sp
-                label.length == 2 -> 11.sp
-                else -> 12.sp
+                label.length == 3 -> 10.sp
+                label.length == 2 -> 12.sp
+                else -> 14.sp
             },
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
